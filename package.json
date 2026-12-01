@@ -1,23 +1,24 @@
 {
   "name": "gds-assistant",
   "private": true,
+  "packageManager": "pnpm@11.24.0",
   "scripts": {
     "build": "wp-scripts build",
     "build:production": "wp-scripts build",
     "start": "wp-scripts start",
-    "test": "npm run lint",
-    "lint": "npm run lint:prettier && npm run lint:js && npm run typecheck",
+    "test": "pnpm run lint",
+    "lint": "pnpm run lint:prettier && pnpm run lint:js && pnpm run typecheck",
     "lint:js": "wp-scripts lint-js resources --ext js,jsx,ts,tsx",
     "lint:prettier": "prettier --check .",
-    "lint:fix": "npm run lint:fix:prettier && npm run lint:fix:js",
+    "lint:fix": "pnpm run lint:fix:prettier && pnpm run lint:fix:js",
     "lint:fix:prettier": "prettier --write .",
     "lint:fix:js": "wp-scripts lint-js resources --ext js,jsx,ts,tsx --fix",
     "typecheck": "tsc --noEmit",
     "ci:scripts": "wp-scripts lint-js resources/scripts --ext js,jsx,ts,tsx --format checkstyle",
-    "translate": "npm run translate:pot && npm run translate:js",
-    "translate:pot": "npm run wp -- i18n make-pot . ./resources/lang/gds-assistant.pot --domain=gds-assistant --include=\"src,resources\"",
-    "translate:js": "npm run wp -- i18n make-json ./resources/lang --pretty-print",
-    "test:e2e": "npx playwright test --config tests/e2e/playwright.config.js",
+    "translate": "pnpm run translate:pot && pnpm run translate:js",
+    "translate:pot": "pnpm run wp i18n make-pot . ./resources/lang/gds-assistant.pot --domain=gds-assistant --include=\"src,resources\"",
+    "translate:js": "pnpm run wp i18n make-json ./resources/lang --pretty-print",
+    "test:e2e": "playwright test --config tests/e2e/playwright.config.js",
     "wp": "../../../../vendor/bin/wp",
     "test:unit": "wp-scripts test-unit-js --passWithNoTests"
   },
@@ -33,9 +34,6 @@
     "@wordpress/dom-ready": "^4.43.0",
     "@wordpress/i18n": "^6.16.0",
     "@wordpress/icons": "^12.1.0"
-  },
-  "overrides": {
-    "date-fns": "4.3.0"
   },
   "devDependencies": {
     "@playwright/test": "^1.59.1",

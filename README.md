@@ -24,8 +24,8 @@ Built on [assistant-ui](https://www.assistant-ui.com/) for the chat UI, WordPres
 
 ```bash
 composer install
-npm install
-npm run build
+pnpm install
+pnpm run build
 wp plugin activate gds-assistant
 ```
 
@@ -196,13 +196,13 @@ Reusable prompt templates stored as a custom post type (`assistant_skill`). Invo
 
 ```bash
 composer install
-npm install
-npm run build          # Production build
-npm run start          # Watch mode
+pnpm install
+pnpm run build         # Production build
+pnpm run start         # Watch mode
 composer lint          # Check PHP code style
 composer lint:fix      # Fix PHP code style
-npm run lint           # Check JS/CSS code style
-npm run lint:fix       # Fix JS/CSS code style
+pnpm run lint          # Check JS/CSS code style
+pnpm run lint:fix      # Fix JS/CSS code style
 ```
 
 ## Testing
