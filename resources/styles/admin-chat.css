@@ -17,6 +17,11 @@
 @source "../../node_modules/@assistant-ui/react-streamdown";
 @source "../../../../node_modules/@assistant-ui/react-streamdown";
 @source "../../../../../../node_modules/@assistant-ui/react-streamdown";
+/* streamdown itself, which npm nested inside react-streamdown but pnpm
+   hoists to the root. */
+@source "../../node_modules/streamdown";
+@source "../../../../node_modules/streamdown";
+@source "../../../../../../node_modules/streamdown";
 
 @theme {
   --color-muted-foreground: #999;

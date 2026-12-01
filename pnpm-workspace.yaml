@@ -1,0 +1,53 @@
+# wp-scripts resolves deep paths assuming a flat tree, which pnpm's default
+# symlinked layout does not provide. Hoisted still installs from the shared
+# store, so the disk saving is unaffected.
+nodeLinker: hoisted
+
+# Wait a week before installing a newly published version. pnpm's setting is
+# in MINUTES: 7 days = 10080 minutes.
+minimumReleaseAge: 10080
+
+overrides:
+  # Moved from package.json's npm `overrides`, which pnpm does not read.
+  date-fns: 4.3.0
+  # The rest keep every dependency edge where package-lock.json had it.
+  # `pnpm import` keeps npm's set of versions but links some dependents to
+  # the other copy where npm had two, and floated a few to newer versions.
+  "@babel/preset-env@7.25.7>@babel/plugin-syntax-import-attributes": 7.26.0
+  "@paulirish/trace_engine>legacy-javascript": 0.0.1
+  "@paulirish/trace_engine>third-party-web": 0.27.0
+  "@pmmmwh/react-refresh-webpack-plugin>type-fest": 0.20.2
+  "@puppeteer/browsers@2.6.1>semver": 7.7.4
+  "@puppeteer/browsers@2.13.2>semver": 7.8.1
+  "@types/wordpress__components>@types/react": 18.3.29
+  "@types/wordpress__notices>@types/react": 18.3.29
+  "@types/wordpress__rich-text>@types/react": 18.3.29
+  "@typescript-eslint/eslint-plugin>semver": 7.7.4
+  "@typescript-eslint/typescript-estree>semver": 7.7.4
+  "@typescript-eslint/utils>semver": 7.7.4
+  "css-loader>semver": 7.7.4
+  "eslint-plugin-jsdoc>semver": 7.7.4
+  "is-bun-module>semver": 7.7.4
+  "istanbul-lib-instrument@6.0.3>semver": 7.7.4
+  "jest-snapshot>semver": 7.7.4
+  "jsdom>ws": 8.20.0
+  "make-dir>semver": 7.7.4
+  "normalize-package-data@3.0.3>semver": 7.7.4
+  "npm-package-json-lint>semver": 7.7.4
+  "postcss-loader>semver": 7.7.4
+  "pretty-format@30.4.1>react-is-19": npm:react-is@19.2.6
+  "puppeteer-core@23.11.1>ws": 8.20.0
+  "puppeteer-core@24.43.1>ws": 8.21.0
+  "webpack-bundle-analyzer>ws": 7.5.10
+  "webpack-dev-server>ws": 8.20.0
+
+# pnpm 11 runs a dependency's install script only when it is named here (npm
+# ran them all), and an unanswered one fails the install.
+# - core-js and core-js-pure only print a funding notice.
+# - @parcel/watcher and unrs-resolver ship prebuilt binaries as optional
+#   dependencies; their scripts only build or fetch one when that is missing.
+allowBuilds:
+  "@parcel/watcher": false
+  core-js: false
+  core-js-pure: false
+  unrs-resolver: false
