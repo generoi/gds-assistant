@@ -261,8 +261,21 @@ final class CoreAiProvider implements LlmProviderInterface
         foreach ($content as $block) {
             if (is_string($block)) {
                 $parts[] = $block;
-            } elseif (is_array($block) && ($block['type'] ?? '') === 'text') {
-                $parts[] = (string) ($block['text'] ?? '');
+            } elseif (is_array($block)) {
+                $type = $block['type'] ?? '';
+                if ($type === 'text') {
+                    $parts[] = (string) ($block['text'] ?? '');
+                } elseif ($type === 'tool_use') {
+                    $name = (string) ($block['name'] ?? '');
+                    $inputJson = (string) json_encode($block['input'] ?? new \stdClass);
+                    $parts[] = "[Tool call: {$name}({$inputJson})]";
+                } elseif ($type === 'tool_result') {
+                    $toolId = (string) ($block['tool_use_id'] ?? '');
+                    $res = is_string($block['content'] ?? null)
+                        ? $block['content']
+                        : (string) json_encode($block['content'] ?? '');
+                    $parts[] = "[Tool result ({$toolId}): {$res}]";
+                }
             }
         }
 

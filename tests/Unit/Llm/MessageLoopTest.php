@@ -539,4 +539,117 @@ class MessageLoopTest extends TestCase
         // Usage events get accumulated AND forwarded — nothing is dropped.
         $this->assertSame(10, $loop->getInputTokens());
     }
+
+    public function test_refuses_disallowed_tool_not_in_allowlist(): void
+    {
+        $executed = false;
+        $provider = $this->mockProvider([
+            [['type' => 'tool_use', 'id' => 'tu_blocked', 'name' => 'gds__cache-clear', 'input' => new \stdClass]],
+            [['type' => 'text', 'text' => 'Tool was unavailable.']],
+        ]);
+
+        $registry = new ToolRegistry;
+        $registry->register(new class($executed) implements ToolProviderInterface
+        {
+            public function __construct(private bool &$executed) {}
+
+            public function getTools(): array
+            {
+                return [[
+                    'name' => 'gds__cache-clear',
+                    'description' => '[DESTRUCTIVE] Clear cache',
+                    'input_schema' => ['type' => 'object', 'properties' => []],
+                ]];
+            }
+
+            public function handles(string $name): bool
+            {
+                return $name === 'gds__cache-clear';
+            }
+
+            public function executeTool(string $name, array $input): mixed
+            {
+                $this->executed = true;
+
+                return ['cleared' => true];
+            }
+        });
+
+        // Simulate read-tier filtering removing cache-clear from $tools.
+        add_filter('gds-assistant/tools', fn () => []);
+
+        try {
+            $loop = new MessageLoop($provider, $registry);
+            $events = [];
+            $loop->run(
+                [['role' => 'user', 'content' => 'Clear cache']],
+                function ($type, $data) use (&$events) {
+                    $events[] = [$type, $data];
+                },
+            );
+
+            $this->assertFalse($executed, 'Disallowed tool must never execute.');
+            $resultEvents = array_values(array_filter($events, fn ($e) => $e[0] === 'tool_result'));
+            $this->assertCount(1, $resultEvents);
+            $this->assertTrue($resultEvents[0][1]['is_error']);
+        } finally {
+            remove_all_filters('gds-assistant/tools');
+        }
+    }
+
+    public function test_rejects_malformed_tool_json_without_executing(): void
+    {
+        $executed = false;
+        $provider = $this->mockProvider([
+            [[
+                'type' => 'tool_use',
+                'id' => 'tu_bad',
+                'name' => 'test__safe-tool',
+                'input' => new \stdClass,
+                '_malformed_json' => 'Tool call JSON was malformed or truncated.',
+            ]],
+            [['type' => 'text', 'text' => 'Sorry, retrying.']],
+        ]);
+
+        $registry = new ToolRegistry;
+        $registry->register(new class($executed) implements ToolProviderInterface
+        {
+            public function __construct(private bool &$executed) {}
+
+            public function getTools(): array
+            {
+                return [[
+                    'name' => 'test__safe-tool',
+                    'description' => '[READ-ONLY] Safe',
+                    'input_schema' => ['type' => 'object', 'properties' => []],
+                ]];
+            }
+
+            public function handles(string $name): bool
+            {
+                return $name === 'test__safe-tool';
+            }
+
+            public function executeTool(string $name, array $input): mixed
+            {
+                $this->executed = true;
+
+                return ['ok' => true];
+            }
+        });
+
+        $loop = new MessageLoop($provider, $registry);
+        $events = [];
+        $loop->run(
+            [['role' => 'user', 'content' => 'Run']],
+            function ($type, $data) use (&$events) {
+                $events[] = [$type, $data];
+            },
+        );
+
+        $this->assertFalse($executed);
+        $resultEvents = array_values(array_filter($events, fn ($e) => $e[0] === 'tool_result'));
+        $this->assertCount(1, $resultEvents);
+        $this->assertTrue($resultEvents[0][1]['is_error']);
+    }
 }

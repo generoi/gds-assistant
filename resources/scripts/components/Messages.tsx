@@ -391,36 +391,36 @@ function SmartToolGroup({
     return null;
   }, [parts, startIndex, endIndex, pendingApprovalIds]);
 
-  if (group) {
+  // Never collapse pending-approval calls into a group — each pending action
+  // must stay individually visible and expanded for review.
+  if (group && group.status !== "pending-approval") {
     return <ToolCallGroup group={group} />;
   }
   return <>{children}</>;
 }
 
-// Extra HTML tags we emit inside assistant messages. Streamdown's default
-// sanitize schema strips these, so we need to permit them explicitly with
-// the attributes we use. We hover-style the tool-call `<abbr>` via CSS so
-// the native browser tooltip still appears on the title attribute.
-const STREAMDOWN_ALLOWED_TAGS = {
-  abbr: ["class", "title"],
-};
-
 interface AssistantMessageTextProps {
   text: string;
 }
 
+const STREAMDOWN_SECURITY = {
+  allowedImagePrefixes:
+    typeof window !== "undefined" ? [window.location.origin] : [],
+  allowedProtocols: ["https:", "http:", "mailto:"],
+  allowDataImages: false,
+};
+
 function AssistantMessageText({
   text,
 }: AssistantMessageTextProps): JSX.Element {
-  // StreamdownTextPrimitive's published types omit our actual props (text,
-  // allowedTags) but the runtime accepts them — these are how assistant-ui
-  // intends the primitive to be used inside a MessagePrimitive.Content
-  // `Text` slot.
+  // StreamdownTextPrimitive's published types omit `text` (populated by the
+  // MessagePrimitive.Content Text slot) while accepting `security` for
+  // rehype-harden URL/image restriction.
   const Primitive = StreamdownTextPrimitive as unknown as React.ComponentType<{
     text: string;
-    allowedTags: Record<string, string[]>;
+    security: typeof STREAMDOWN_SECURITY;
   }>;
-  return <Primitive text={text} allowedTags={STREAMDOWN_ALLOWED_TAGS} />;
+  return <Primitive text={text} security={STREAMDOWN_SECURITY} />;
 }
 
 /**

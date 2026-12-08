@@ -126,7 +126,12 @@ class OAuthAuth implements AuthStrategyInterface
             $params['scope'] = implode(' ', (array) $scopes);
         }
 
-        return add_query_arg(array_map('rawurlencode', $params), $meta['authorization_endpoint']);
+        $authEndpoint = (string) ($meta['authorization_endpoint'] ?? '');
+        if (! McpServerConfig::isValidEndpointUrl($authEndpoint)) {
+            return new \WP_Error('oauth_invalid_endpoint', 'OAuth authorization endpoint is invalid or uses an unsafe scheme.');
+        }
+
+        return add_query_arg(array_map('rawurlencode', $params), $authEndpoint);
     }
 
     /**
@@ -195,25 +200,34 @@ class OAuthAuth implements AuthStrategyInterface
     {
         $stored = TokenStore::getServerMeta($this->server->name);
         if (! empty($stored['auth_endpoint']) && ! empty($stored['token_endpoint'])) {
-            return [
-                'authorization_endpoint' => $stored['auth_endpoint'],
-                'token_endpoint' => $stored['token_endpoint'],
-                'registration_endpoint' => $stored['registration_endpoint'] ?? null,
-                'scopes_supported' => $stored['scopes_supported'] ?? [],
-            ];
+            if (
+                McpServerConfig::isValidEndpointUrl((string) $stored['auth_endpoint'])
+                && McpServerConfig::isValidEndpointUrl((string) $stored['token_endpoint'])
+                && (empty($stored['registration_endpoint']) || McpServerConfig::isValidEndpointUrl((string) $stored['registration_endpoint']))
+            ) {
+                return [
+                    'authorization_endpoint' => $stored['auth_endpoint'],
+                    'token_endpoint' => $stored['token_endpoint'],
+                    'registration_endpoint' => $stored['registration_endpoint'] ?? null,
+                    'scopes_supported' => $stored['scopes_supported'] ?? [],
+                ];
+            }
         }
 
         $authServerUrl = $this->discoverAuthorizationServer();
         if (is_wp_error($authServerUrl)) {
             return $authServerUrl;
         }
+        if (! McpServerConfig::isValidEndpointUrl($authServerUrl)) {
+            return new \WP_Error('oauth_bad_auth_server', 'Discovered OAuth authorization server URL is invalid or unsafe.');
+        }
 
         $metaUrl = rtrim($authServerUrl, '/').'/.well-known/oauth-authorization-server';
-        $response = wp_remote_get($metaUrl, ['timeout' => 10]);
+        $response = wp_safe_remote_get($metaUrl, ['timeout' => 10]);
         if (is_wp_error($response) || wp_remote_retrieve_response_code($response) >= 400) {
             // Some providers expose OIDC-style metadata instead.
             $metaUrl = rtrim($authServerUrl, '/').'/.well-known/openid-configuration';
-            $response = wp_remote_get($metaUrl, ['timeout' => 10]);
+            $response = wp_safe_remote_get($metaUrl, ['timeout' => 10]);
         }
         if (is_wp_error($response)) {
             return $response;
@@ -226,10 +240,27 @@ class OAuthAuth implements AuthStrategyInterface
             return new \WP_Error('oauth_metadata_invalid', 'OAuth metadata document is missing required endpoints');
         }
 
+        if (
+            ! is_string($meta['authorization_endpoint'])
+            || ! McpServerConfig::isValidEndpointUrl($meta['authorization_endpoint'])
+            || ! is_string($meta['token_endpoint'])
+            || ! McpServerConfig::isValidEndpointUrl($meta['token_endpoint'])
+        ) {
+            return new \WP_Error('oauth_metadata_unsafe', 'OAuth metadata contains an invalid or unsafe endpoint URL');
+        }
+
+        $registrationEndpoint = null;
+        if (! empty($meta['registration_endpoint'])) {
+            if (! is_string($meta['registration_endpoint']) || ! McpServerConfig::isValidEndpointUrl($meta['registration_endpoint'])) {
+                return new \WP_Error('oauth_metadata_unsafe', 'OAuth registration_endpoint URL is invalid or unsafe');
+            }
+            $registrationEndpoint = $meta['registration_endpoint'];
+        }
+
         TokenStore::mergeServerMeta($this->server->name, [
             'auth_endpoint' => $meta['authorization_endpoint'],
             'token_endpoint' => $meta['token_endpoint'],
-            'registration_endpoint' => $meta['registration_endpoint'] ?? null,
+            'registration_endpoint' => $registrationEndpoint,
             'scopes_supported' => $meta['scopes_supported'] ?? [],
         ]);
 
@@ -243,6 +274,10 @@ class OAuthAuth implements AuthStrategyInterface
      */
     private function discoverAuthorizationServer(): string|\WP_Error
     {
+        if (! McpServerConfig::isValidEndpointUrl($this->server->url)) {
+            return new \WP_Error('oauth_bad_url', 'Invalid or unsafe MCP server URL');
+        }
+
         $parsed = wp_parse_url($this->server->url);
         if (! $parsed || empty($parsed['host'])) {
             return new \WP_Error('oauth_bad_url', 'Invalid MCP server URL');
@@ -258,13 +293,18 @@ class OAuthAuth implements AuthStrategyInterface
             $origin.'/.well-known/oauth-protected-resource',
         ];
         foreach ($candidates as $url) {
-            $response = wp_remote_get($url, ['timeout' => 10]);
+            $response = wp_safe_remote_get($url, ['timeout' => 10]);
             if (is_wp_error($response) || wp_remote_retrieve_response_code($response) >= 400) {
                 continue;
             }
             $data = json_decode(wp_remote_retrieve_body($response), true);
-            if (is_array($data) && ! empty($data['authorization_servers'][0])) {
-                return (string) $data['authorization_servers'][0];
+            if (is_array($data) && ! empty($data['authorization_servers'][0]) && is_string($data['authorization_servers'][0])) {
+                $discovered = $data['authorization_servers'][0];
+                if (! McpServerConfig::isValidEndpointUrl($discovered)) {
+                    return new \WP_Error('oauth_bad_auth_server', 'Discovered authorization server URL is invalid or unsafe.');
+                }
+
+                return $discovered;
             }
         }
 
@@ -320,7 +360,11 @@ class OAuthAuth implements AuthStrategyInterface
             $registration['scope'] = implode(' ', (array) $this->server->auth['scopes']);
         }
 
-        $response = wp_remote_post($meta['registration_endpoint'], [
+        if (! is_string($meta['registration_endpoint']) || ! McpServerConfig::isValidEndpointUrl($meta['registration_endpoint'])) {
+            return new \WP_Error('oauth_registration_unsafe', 'OAuth registration endpoint URL is invalid or unsafe.');
+        }
+
+        $response = wp_safe_remote_post($meta['registration_endpoint'], [
             'timeout' => 15,
             'headers' => ['Content-Type' => 'application/json', 'Accept' => 'application/json'],
             'body' => wp_json_encode($registration),
@@ -364,8 +408,9 @@ class OAuthAuth implements AuthStrategyInterface
         // short lock; if we can't get it, another request is refreshing now
         // and we re-read the stored token.
         $lockKey = $this->refreshLockKey();
+        $lockMode = $this->acquireRefreshLock($lockKey);
         $waited = 0;
-        while (get_transient($lockKey) !== false) {
+        while ($lockMode === false) {
             if ($waited >= 30) {
                 // Give up waiting; fall through to our own attempt.
                 break;
@@ -373,17 +418,21 @@ class OAuthAuth implements AuthStrategyInterface
             usleep(200_000); // 0.2s
             $waited += 1;
 
-            // If someone else refreshed while we waited, use their result.
+            // Clear the in-process user_meta cache so we see a token refreshed
+            // by another concurrent worker.
+            wp_cache_delete($this->userId, 'user_meta');
             $fresh = TokenStore::getUserTokens($this->server->name, $this->userId);
             if (! empty($fresh['access_token']) && (int) ($fresh['expires_at'] ?? 0) - self::REFRESH_MARGIN > time()) {
                 return $fresh['access_token'];
             }
+
+            $lockMode = $this->acquireRefreshLock($lockKey);
         }
-        set_transient($lockKey, 1, 30);
 
         try {
-            // Re-read after acquiring the lock in case another process already
-            // refreshed and wrote a new token.
+            // Re-read after acquiring the lock (bypassing stale user_meta cache)
+            // in case another process already refreshed and wrote a new token.
+            wp_cache_delete($this->userId, 'user_meta');
             $tokens = TokenStore::getUserTokens($this->server->name, $this->userId);
             if (! empty($tokens['access_token']) && (int) ($tokens['expires_at'] ?? 0) - self::REFRESH_MARGIN > time()) {
                 return $tokens['access_token'];
@@ -421,8 +470,48 @@ class OAuthAuth implements AuthStrategyInterface
 
             return $result['access_token'] ?? null;
         } finally {
-            delete_transient($lockKey);
+            if ($lockMode !== false) {
+                $this->releaseRefreshLock($lockKey, $lockMode);
+            }
         }
+    }
+
+    private function acquireRefreshLock(string $lockKey): string|false
+    {
+        if (wp_using_ext_object_cache()) {
+            return wp_cache_add($lockKey, 1, 'gds_assistant_locks', 30) ? 'cache' : false;
+        }
+
+        global $wpdb;
+        if (isset($wpdb)) {
+            $acquired = $wpdb->get_var($wpdb->prepare('SELECT GET_LOCK(%s, 0)', $lockKey));
+            if ($acquired === '1' || $acquired === 1) {
+                return 'db';
+            }
+            if ($acquired === '0' || $acquired === 0) {
+                return false;
+            }
+        }
+
+        return add_option('_gds_lock_'.$lockKey, time() + 30, '', false) ? 'option' : false;
+    }
+
+    private function releaseRefreshLock(string $lockKey, string $lockMode): void
+    {
+        if ($lockMode === 'cache') {
+            wp_cache_delete($lockKey, 'gds_assistant_locks');
+
+            return;
+        }
+        if ($lockMode === 'db') {
+            global $wpdb;
+            if (isset($wpdb)) {
+                $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', $lockKey));
+            }
+
+            return;
+        }
+        delete_option('_gds_lock_'.$lockKey);
     }
 
     private function refreshLockKey(): string
@@ -436,7 +525,11 @@ class OAuthAuth implements AuthStrategyInterface
      */
     private function postTokenEndpoint(string $url, array $body): array|\WP_Error
     {
-        $response = wp_remote_post($url, [
+        if (! McpServerConfig::isValidEndpointUrl($url)) {
+            return new \WP_Error('oauth_token_unsafe', 'OAuth token endpoint URL is invalid or unsafe.');
+        }
+
+        $response = wp_safe_remote_post($url, [
             'timeout' => 15,
             'headers' => [
                 'Accept' => 'application/json',

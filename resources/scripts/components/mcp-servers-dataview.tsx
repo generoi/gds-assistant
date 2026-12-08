@@ -50,6 +50,30 @@ interface NoticeState {
 }
 
 /**
+ * Extract a human-readable message from Error, WP REST error objects, or strings.
+ * @param e
+ * @param fallback
+ */
+function extractErrorMessage(e: unknown, fallback: string): string {
+  if (e instanceof Error && e.message) {
+    return e.message;
+  }
+  if (typeof e === "string" && e) {
+    return e;
+  }
+  if (e && typeof e === "object") {
+    const obj = e as { message?: unknown; data?: { message?: unknown } };
+    if (typeof obj.message === "string" && obj.message) {
+      return obj.message;
+    }
+    if (typeof obj.data?.message === "string" && obj.data.message) {
+      return obj.data.message;
+    }
+  }
+  return fallback;
+}
+
+/**
  * List + connect/disconnect + add/delete UI for MCP servers.
  *
  * Servers come from three sources, displayed via an origin badge:
@@ -78,8 +102,10 @@ export function McpServersDataView(): JSX.Element {
       })) as ServerRow[] | unknown;
       setServers(Array.isArray(data) ? (data as ServerRow[]) : []);
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      setNotice({ type: "error", text: message || "Failed to load" });
+      setNotice({
+        type: "error",
+        text: extractErrorMessage(e, "Failed to load"),
+      });
     } finally {
       setLoading(false);
     }
@@ -97,13 +123,21 @@ export function McpServersDataView(): JSX.Element {
         method: "POST",
       })) as ConnectResponse;
       if (res?.authorization_url) {
-        window.location.href = res.authorization_url;
+        const parsed = new URL(res.authorization_url);
+        if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+          throw new Error(
+            __("Refusing unsafe authorization URL protocol.", "gds-assistant"),
+          );
+        }
+        window.location.href = parsed.href;
         return;
       }
       setNotice({ type: "error", text: "No authorization URL returned" });
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      setNotice({ type: "error", text: message || "Connect failed" });
+      setNotice({
+        type: "error",
+        text: extractErrorMessage(e, "Connect failed"),
+      });
     } finally {
       setBusy(null);
     }
@@ -127,8 +161,10 @@ export function McpServersDataView(): JSX.Element {
         });
         load();
       } catch (e) {
-        const message = e instanceof Error ? e.message : String(e);
-        setNotice({ type: "error", text: message || "Disconnect failed" });
+        setNotice({
+          type: "error",
+          text: extractErrorMessage(e, "Disconnect failed"),
+        });
       } finally {
         setBusy(null);
       }
@@ -159,8 +195,10 @@ export function McpServersDataView(): JSX.Element {
         setNotice({ type: "success", text: __("Removed.", "gds-assistant") });
         load();
       } catch (e) {
-        const text = e instanceof Error ? e.message : String(e);
-        setNotice({ type: "error", text: text || "Delete failed" });
+        setNotice({
+          type: "error",
+          text: extractErrorMessage(e, "Delete failed"),
+        });
       } finally {
         setBusy(null);
       }
@@ -456,9 +494,16 @@ function ServerModal({
 
   // Callback URL for this server-to-be. Shown so admins can copy it into
   // the OAuth provider's redirect-URI field when registering the app.
-  const previewCallback = name
-    ? `${window.location.origin}/wp-json/gds-assistant/v1/mcp/${name}/callback`
-    : null;
+  const restRoot = (
+    window.gdsAssistant?.restUrl ||
+    `${window.location.origin}/wp-json/gds-assistant/v1/`
+  ).replace(/\/$/, "");
+  let previewCallback: string | null = null;
+  if (typeof initialRow?.callback_url === "string" && initialRow.callback_url) {
+    previewCallback = initialRow.callback_url;
+  } else if (name) {
+    previewCallback = `${restRoot}/mcp/${name}/callback`;
+  }
 
   const save = async () => {
     setError(null);
@@ -500,8 +545,7 @@ function ServerModal({
       });
       onSaved();
     } catch (e) {
-      const message = e instanceof Error ? e.message : String(e);
-      setError(message || "Save failed");
+      setError(extractErrorMessage(e, "Save failed"));
     } finally {
       setSaving(false);
     }
@@ -638,14 +682,14 @@ function ServerModal({
         <TextControl
           label={__("Env var name", "gds-assistant")}
           help={__(
-            "Name of the environment variable holding the bearer token. Set it in .env — it's never stored in the database.",
+            "Name of the environment variable holding the bearer token (must start with GDS_ASSISTANT_MCP_). Set it in .env — it's never stored in the database.",
             "gds-assistant",
           )}
           value={envName}
           onChange={(v: string) =>
             setEnvName(v.toUpperCase().replace(/[^A-Z0-9_]/g, ""))
           }
-          placeholder="INTERNAL_MCP_TOKEN"
+          placeholder="GDS_ASSISTANT_MCP_INTERNAL_TOKEN"
         />
       )}
       <div style={{ display: "flex", gap: 8, marginTop: 16 }}>
@@ -685,9 +729,7 @@ function readInitialNotice(): NoticeState | null {
     const msg = params.get("mcp_msg");
     return {
       type: "error",
-      text: msg
-        ? decodeURIComponent(msg)
-        : __("MCP connection failed.", "gds-assistant"),
+      text: msg || __("MCP connection failed.", "gds-assistant"),
     };
   }
   return null;

@@ -61,6 +61,11 @@ class ChatEndpoint
                     'default' => null,
                     'description' => 'Results of client-executed editor tools, posted back to resume the loop: [{tool_use_id, result, is_error}].',
                 ],
+                'tool_approval' => [
+                    'type' => 'object',
+                    'default' => null,
+                    'description' => 'Structured approval decision: {tool_use_id, approved, trust_host?}.',
+                ],
             ],
         ]);
     }
@@ -103,11 +108,12 @@ class ChatEndpoint
             ], 429);
         }
 
-        $messages = $request->get_param('messages');
+        $rawMessages = $request->get_param('messages');
+        $rawMessages = is_array($rawMessages) ? $rawMessages : [];
         $conversationId = $request->get_param('conversation_id');
 
-        // Normalize messages
-        $messages = $this->normalizeMessages($messages);
+        // Normalize incoming user messages (strictly user role + text/validated image blocks).
+        $incomingMessages = $this->normalizeMessages($rawMessages);
 
         // Resolve model and provider
         $modelKey = $request->get_param('model') ?: ProviderRegistry::getDefaultModelKey();
@@ -133,35 +139,26 @@ class ChatEndpoint
         $store = new ConversationStore;
         $model = $modelId;
         $conversation = null;
+        $storedMessages = [];
 
         if ($conversationId) {
             $conversation = $store->get($conversationId);
             if (! $conversation || $conversation->userId !== $userId) {
                 return new WP_REST_Response(['error' => 'Conversation not found'], 404);
             }
-            // Prepend stored messages so the LLM has full context
             $storedMessages = $conversation->messages;
             if (! empty($storedMessages)) {
                 $storedMessages = self::sanitizeMessages($storedMessages);
-                // Recover from stranded client tool calls: if a previous turn
-                // emitted a `tool_use` (e.g. an editor write tool) whose
-                // approval Promise never resolved — page refresh mid-decision,
-                // CDP timeout in a test, etc. — Anthropic would reject the
-                // next request because every tool_use needs a matching
-                // tool_result. Inject a synthetic "cancelled" result so the
-                // conversation can continue instead of silently failing.
                 $storedMessages = self::patchOrphanToolUses($storedMessages);
-                // Heal "mixed" user messages saved by the old merge logic
-                // (tool_result blocks combined with plain text in one bag) —
-                // split them back into a tool-result message followed by a
-                // text message so the OpenAI converter doesn't silently drop
-                // the text.
                 $storedMessages = self::splitMixedUserMessages($storedMessages);
-                $messages = array_merge($storedMessages, $messages);
             }
         } else {
             $conversationId = $store->create($userId, $model);
         }
+
+        // Build tool registry once per request (shared by approval handler + MessageLoop).
+        $toolRegistry = new ToolRegistry;
+        do_action('gds-assistant/register_tools', $toolRegistry);
 
         // Set up SSE headers
         $this->startSSE();
@@ -172,46 +169,43 @@ class ChatEndpoint
             'model' => $modelKey,
         ]);
 
-        // Resume after browser-executed editor tools: splice each client result
-        // into its pending_client stub, then let the loop continue.
+        // Resume after browser-executed editor tools OR structured/legacy approval:
+        // ONLY DB-loaded $storedMessages are ever passed to approval/client-result
+        // handlers so clients cannot forge tool_use or tool_result blocks.
         $clientResults = $request->get_param('client_tool_results');
-        $approval = $this->detectToolApproval($request->get_param('messages'));
+        $approval = $this->resolveToolApproval($request, $rawMessages);
+        $isResuming = false;
+
         if (is_array($clientResults) && $clientResults) {
-            array_pop($messages); // remove the control message
+            $isResuming = true;
             $messages = $this->handleClientToolResults(
-                $messages, $clientResults,
+                $storedMessages, $clientResults,
                 fn (string $type, array $data) => $this->sendSSE($type, $data),
                 $conversationId, $userId,
             );
+            // Persist resolved client tool results immediately before running the loop.
+            $store->update($conversationId, ['messages' => $messages]);
         } elseif ($approval) {
-            [$toolUseId, $approved] = $approval;
-            // Remove the approval message from the conversation (it's a control message)
-            array_pop($messages);
+            $isResuming = true;
+            [$toolUseId, $approved, $trustHost] = $approval;
             $messages = $this->handleToolApproval(
-                $messages, $toolUseId, $approved,
+                $storedMessages, $toolUseId, $approved,
                 fn (string $type, array $data) => $this->sendSSE($type, $data),
-                $conversationId, $userId,
+                $conversationId, $userId, $toolRegistry, $trustHost,
             );
+            // Persist resolved approvals immediately before $loop->run() so
+            // mid-loop errors cannot leave pending_approval stubs replayable.
+            $store->update($conversationId, ['messages' => $messages]);
         } else {
-            // User sent a regular message (not an approval click). If the
-            // conversation still has pending_approval stubs — e.g. from an
-            // earlier turn where the Approve UI was dismissed without being
-            // clicked — re-emit the approval_required events so the buttons
-            // come back. We do NOT alter message content here: the LLM will
-            // see the pending state and can respond ("please click Approve")
-            // while the UI simultaneously surfaces the buttons.
+            $messages = array_merge($storedMessages, $incomingMessages);
             $this->resurfacePendingApprovals(
-                $messages,
+                $storedMessages,
                 fn (string $type, array $data) => $this->sendSSE($type, $data),
             );
         }
 
         // Allow filter to override the provider
         $provider = apply_filters('gds-assistant/provider', $provider);
-
-        // Build tool registry
-        $toolRegistry = new ToolRegistry;
-        do_action('gds-assistant/register_tools', $toolRegistry);
 
         // Run the agentic loop with audit logging
         $auditLog = new AuditLog;
@@ -254,25 +248,14 @@ class ChatEndpoint
                 'user' => $userId,
                 'model' => $modelId,
                 'provider' => $provider->name(),
-                'new_messages' => count($request->get_param('messages')),
+                'new_messages' => count($incomingMessages),
                 'total_messages' => count($messages),
             ]);
 
-            // When the user typed into the chat with something selected in the
-            // editor, the client attaches a selection snapshot on the editor
-            // context. Prepend a short summary to the latest user message body
-            // so the model has the snippet inline (avoids an
-            // `editor__read_selection` round-trip on common "rewrite this" /
-            // "translate these" prompts). Done here instead of in the system
-            // prompt to keep the prompt cache stable across selection changes.
-            // Skip when resuming a tool / approval flow: those branches
-            // popped the trailing control message above, so there's no fresh
-            // user message to annotate.
             if (
                 is_array($editorContext)
                 && ! empty($editorContext['has_editor'])
-                && ! is_array($clientResults)
-                && ! $approval
+                && ! $isResuming
             ) {
                 $preamble = $this->buildSelectionPreamble($editorContext);
                 if ($preamble !== '') {
@@ -284,6 +267,7 @@ class ChatEndpoint
             // appended out-of-band by the Undo button) so the provider sees
             // valid alternating roles. No-op for normal alternating histories.
             $messages = self::mergeConsecutiveRoles($messages);
+            $preLoopCount = $isResuming ? count($messages) : max(0, count($messages) - count($incomingMessages));
 
             $updatedMessages = $loop->run(
                 $messages,
@@ -315,9 +299,6 @@ class ChatEndpoint
                 'output_tokens' => $loop->getOutputTokens(),
             ]);
 
-            // Count this request's tokens against the user's daily budget.
-            TokenBudget::record($userId, $loop->getInputTokens() + $loop->getOutputTokens());
-
             // Persist conversation (only set title on first save)
             // Stamp a per-message timestamp (epoch ms) on anything that doesn't
             // carry one yet, so timestamps persist with the conversation and
@@ -333,10 +314,12 @@ class ChatEndpoint
                 return $m;
             }, $updatedMessages);
 
+            $prevInputTokens = $conversation ? $conversation->totalInputTokens : 0;
+            $prevOutputTokens = $conversation ? $conversation->totalOutputTokens : 0;
             $updateData = [
                 'messages' => $updatedMessages,
-                'total_input_tokens' => $loop->getInputTokens(),
-                'total_output_tokens' => $loop->getOutputTokens(),
+                'total_input_tokens' => $prevInputTokens + $loop->getInputTokens(),
+                'total_output_tokens' => $prevOutputTokens + $loop->getOutputTokens(),
             ];
 
             $currentTitle = $conversation ? $conversation->title : '';
@@ -349,8 +332,9 @@ class ChatEndpoint
             if ($newSummary) {
                 $updateData['summary'] = $newSummary;
             } else {
-                // Append a turn summary to the rolling summary
-                $newMessages = array_slice($updatedMessages, count($messages) - count($request->get_param('messages')));
+                // Append a turn summary to the rolling summary using the slice
+                // captured before $loop->run().
+                $newMessages = array_slice($updatedMessages, $preLoopCount);
                 $turnSummary = ContextCompressor::buildTurnSummary($newMessages);
                 if ($turnSummary) {
                     $current = $existingSummary;
@@ -362,12 +346,19 @@ class ChatEndpoint
 
             $store->update($conversationId, $updateData);
         } catch (\Throwable $e) {
-            $this->sendSSE('error', ['message' => $e->getMessage()]);
+            $clientMessage = (defined('WP_DEBUG') && WP_DEBUG)
+                ? $e->getMessage()
+                : 'An internal error occurred while processing your request.';
+            $this->sendSSE('error', ['message' => $clientMessage]);
             self::log('error', $e->getMessage(), [
                 'conversation' => $conversationId,
                 'file' => $e->getFile().':'.$e->getLine(),
                 'trace' => $e->getTraceAsString(),
             ]);
+        } finally {
+            // Always record tokens consumed against the user's daily budget,
+            // even on mid-stream exceptions or client disconnects.
+            TokenBudget::record($userId, $loop->getInputTokens() + $loop->getOutputTokens());
         }
 
         exit;
@@ -730,74 +721,151 @@ class ChatEndpoint
     }
 
     /**
-     * @param  array<int, array<string, mixed>>  $messages
+     * Strictly normalize incoming client messages: ONLY `role === 'user'`
+     * messages and ONLY `text` or validated `image` blocks are accepted.
+     * Prevents clients from forging assistant turns, `tool_use`, or `tool_result`
+     * blocks in the POST body.
+     *
+     * @param  array<int, mixed>  $messages
      * @return list<array{role: string, content: string|list<array<string, mixed>>}>
      */
     private function normalizeMessages(array $messages): array
     {
-        return array_values(array_map(function (array $msg): array {
+        $normalized = [];
+
+        foreach ($messages as $msg) {
+            if (! is_array($msg)) {
+                continue;
+            }
             $role = (string) ($msg['role'] ?? 'user');
+            if ($role !== 'user') {
+                continue;
+            }
             $content = $msg['content'] ?? '';
 
             if (is_string($content)) {
-                return ['role' => $role, 'content' => $content];
+                $normalized[] = ['role' => 'user', 'content' => $content];
+
+                continue;
             }
 
-            // Validate and filter image content blocks
-            if (is_array($content)) {
-                $content = array_values(array_filter($content, function ($block) {
-                    if (($block['type'] ?? '') !== 'image') {
-                        return true;
+            if (! is_array($content)) {
+                continue;
+            }
+
+            $cleanBlocks = [];
+            foreach ($content as $block) {
+                if (! is_array($block)) {
+                    continue;
+                }
+                $type = (string) ($block['type'] ?? '');
+
+                if ($type === 'text') {
+                    $cleanBlocks[] = [
+                        'type' => 'text',
+                        'text' => (string) ($block['text'] ?? ''),
+                    ];
+
+                    continue;
+                }
+
+                if ($type !== 'image') {
+                    // Reject forged tool_use, tool_result, server_tool_use, etc.
+                    continue;
+                }
+
+                $source = is_array($block['source'] ?? null) ? $block['source'] : [];
+                $sourceType = (string) ($source['type'] ?? '');
+
+                if ($sourceType === 'url') {
+                    $url = trim((string) ($source['url'] ?? ''));
+                    if ($url === '' || ! filter_var($url, FILTER_VALIDATE_URL)) {
+                        continue;
+                    }
+                    $scheme = strtolower((string) parse_url($url, PHP_URL_SCHEME));
+                    if (! in_array($scheme, ['http', 'https'], true)) {
+                        continue;
+                    }
+                    $siteHost = strtolower((string) parse_url(home_url(), PHP_URL_HOST));
+                    $imageHost = strtolower((string) parse_url($url, PHP_URL_HOST));
+                    if ($imageHost !== $siteHost && $scheme !== 'https') {
+                        continue;
+                    }
+                    if (function_exists('wp_http_validate_url') && ! wp_http_validate_url($url)) {
+                        continue;
                     }
 
-                    $source = $block['source'] ?? [];
-                    $sourceType = $source['type'] ?? '';
+                    $cleanBlocks[] = [
+                        'type' => 'image',
+                        'source' => [
+                            'type' => 'url',
+                            'url' => $url,
+                        ],
+                    ];
 
-                    // URL-type images: validate it's a real URL on our domain
-                    if ($sourceType === 'url') {
-                        $url = $source['url'] ?? '';
-                        if (! filter_var($url, FILTER_VALIDATE_URL)) {
-                            return false;
-                        }
-                        // Only allow same-origin or https URLs
-                        $siteHost = parse_url(home_url(), PHP_URL_HOST);
-                        $imageHost = parse_url($url, PHP_URL_HOST);
-                        if ($imageHost !== $siteHost && ! str_starts_with($url, 'https://')) {
-                            return false;
-                        }
+                    continue;
+                }
 
-                        return true;
-                    }
-
-                    // Base64-type images: validate media type and size
-                    $mediaType = $source['media_type'] ?? '';
-                    $data = $source['data'] ?? '';
+                if ($sourceType === 'base64') {
+                    $mediaType = (string) ($source['media_type'] ?? '');
+                    $data = (string) ($source['data'] ?? '');
 
                     if (! in_array($mediaType, self::ALLOWED_IMAGE_TYPES, true)) {
-                        return false;
+                        continue;
+                    }
+                    if ($data === '' || strlen($data) > self::MAX_IMAGE_SIZE) {
+                        continue;
                     }
 
-                    if (strlen($data) > self::MAX_IMAGE_SIZE) {
-                        return false;
-                    }
-
-                    return true;
-                }));
+                    $cleanBlocks[] = [
+                        'type' => 'image',
+                        'source' => [
+                            'type' => 'base64',
+                            'media_type' => $mediaType,
+                            'data' => $data,
+                        ],
+                    ];
+                }
             }
 
-            return [
-                'role' => $role,
-                'content' => is_array($content) ? array_values($content) : [],
+            $normalized[] = [
+                'role' => 'user',
+                'content' => $cleanBlocks,
             ];
-        }, $messages));
+        }
+
+        return $normalized;
+    }
+
+    /**
+     * Resolve tool approval from either the structured `tool_approval` REST
+     * parameter (preferred) or the legacy `__tool_approved__:` / `__tool_denied__:`
+     * control message format. Never fires side effects here — `approve_with_trust`
+     * is verified and fired inside `handleToolApproval()`.
+     *
+     * @param  array<int, array<string, mixed>>  $rawMessages
+     * @return array{0: string, 1: bool, 2: string}|null [toolUseId, approved, trustHost]
+     */
+    private function resolveToolApproval(WP_REST_Request $request, array $rawMessages): ?array
+    {
+        $structured = $request->get_param('tool_approval');
+        if (is_array($structured) && ! empty($structured['tool_use_id'])) {
+            return [
+                (string) $structured['tool_use_id'],
+                ! empty($structured['approved']),
+                is_string($structured['trust_host'] ?? null) ? trim($structured['trust_host']) : '',
+            ];
+        }
+
+        return $this->detectToolApproval($rawMessages);
     }
 
     /**
      * Check if the incoming messages contain a tool approval/denial response.
-     * Returns [toolUseId, approved] or null.
+     * Returns [toolUseId, approved, trustHost] or null.
      *
      * @param  array<int, array<string, mixed>>  $messages
-     * @return array{0: string, 1: bool}|null
+     * @return array{0: string, 1: bool, 2: string}|null
      */
     private function detectToolApproval(array $messages): ?array
     {
@@ -813,29 +881,25 @@ class ChatEndpoint
 
         if (str_starts_with($content, '__tool_approved__:')) {
             $rest = substr($content, strlen('__tool_approved__:'));
-            // Optional "|trust:host" suffix signals trust-on-approval.
+            // Optional "|trust:host" suffix signals trust-on-approval (verified in handleToolApproval).
             $parts = explode('|trust:', $rest, 2);
             $toolUseId = $parts[0];
-            $trustHost = $parts[1] ?? '';
-            if ($trustHost !== '') {
-                do_action('gds-assistant/approve_with_trust', $trustHost);
-            }
+            $trustHost = trim($parts[1] ?? '');
 
-            return [$toolUseId, true];
+            return [$toolUseId, true, $trustHost];
         }
         if (str_starts_with($content, '__tool_denied__:')) {
-            return [substr($content, strlen('__tool_denied__:')), false];
+            return [substr($content, strlen('__tool_denied__:')), false, ''];
         }
 
         return null;
     }
 
     /**
-     * Handle tool approval: when a single tool_use_id is provided, approve or
-     * deny only that one — BUT also batch-approve/deny any sibling pending
-     * tool_results that came from the same assistant message, because the UI
-     * only surfaces one Approve/Deny button per turn and the user expects
-     * their one click to cover all prompts they saw.
+     * Handle tool approval: resolves ONLY genuinely pending `tool_result`
+     * stubs loaded from the DB (`is_pending === true`). Never replays
+     * previously resolved or denied tool calls, and gates `approve_with_trust`
+     * behind `manage_options` + exact host match against the pending tool's URL.
      *
      * @param  array<int, array<string, mixed>>  $storedMessages
      * @return array<int, array<string, mixed>>
@@ -847,13 +911,17 @@ class ChatEndpoint
         callable $onEvent,
         string $conversationUuid = '',
         int $userId = 0,
+        ?ToolRegistry $toolRegistry = null,
+        string $trustHost = '',
     ): array {
-        $toolRegistry = new ToolRegistry;
-        do_action('gds-assistant/register_tools', $toolRegistry);
+        if ($toolRegistry === null) {
+            $toolRegistry = new ToolRegistry;
+            do_action('gds-assistant/register_tools', $toolRegistry);
+        }
         $auditLog = new AuditLog;
 
         // Collect all (tool_use_id → [name, input]) pairs that currently have
-        // a pending_approval tool_result.
+        // a pending_approval tool_result in DB-loaded history.
         $pending = [];
         foreach ($storedMessages as $msg) {
             if (! is_array($msg['content'] ?? null)) {
@@ -862,10 +930,10 @@ class ChatEndpoint
             // assistant tool_use blocks → name + input
             if (($msg['role'] ?? '') === 'assistant') {
                 foreach ($msg['content'] as $block) {
-                    if (is_array($block) && ($block['type'] ?? '') === 'tool_use') {
+                    if (is_array($block) && ($block['type'] ?? '') === 'tool_use' && ! empty($block['id'])) {
                         $pending[$block['id']] = [
-                            'name' => $block['name'],
-                            'input' => json_decode(json_encode($block['input'] ?? []), true) ?: [],
+                            'name' => (string) ($block['name'] ?? ''),
+                            'input' => json_decode((string) json_encode($block['input'] ?? []), true) ?: [],
                             'is_pending' => false,
                         ];
                     }
@@ -883,6 +951,9 @@ class ChatEndpoint
                         $decoded = json_decode($content, true);
                         if (is_array($decoded) && ($decoded['status'] ?? '') === 'pending_approval') {
                             $pending[$id]['is_pending'] = true;
+                            if (! empty($decoded['canonical_name']) && is_string($decoded['canonical_name'])) {
+                                $pending[$id]['name'] = $decoded['canonical_name'];
+                            }
                         }
                     }
                 }
@@ -891,11 +962,10 @@ class ChatEndpoint
 
         $pendingIds = array_keys(array_filter($pending, fn ($p) => $p['is_pending']));
 
-        // If the client referenced a tool that we can't find at all (stale
-        // client state, e.g. after a manual DB edit), emit a single denial
-        // event for it so the approval UI can clear. Otherwise fall through
-        // to the normal batch-resolution path.
-        if (! $pendingIds && ! isset($pending[$toolUseId])) {
+        // Only execute/deny genuinely pending stubs. If none exist (or the
+        // requested tool_use_id is not currently pending), emit a denial event
+        // so the UI clears and never replay historical or forged tool calls.
+        if (! $pendingIds || ($toolUseId !== '' && ! in_array($toolUseId, $pendingIds, true))) {
             $onEvent('tool_result', [
                 'tool_use_id' => $toolUseId,
                 'result' => ['error' => 'User denied this action'],
@@ -905,10 +975,24 @@ class ChatEndpoint
             return $storedMessages;
         }
 
-        // Make sure the explicitly-requested tool is among the pending set; if
-        // not, prepend it so a focused approval still fires.
-        if (isset($pending[$toolUseId]) && ! in_array($toolUseId, $pendingIds, true)) {
-            $pendingIds[] = $toolUseId;
+        // Fire approve_with_trust ONLY when an administrator approves a pending
+        // call whose verified input URL actually matches the requested host.
+        if ($approved && $trustHost !== '' && current_user_can('manage_options')) {
+            $normalizedTrust = strtolower($trustHost);
+            $matchedHost = false;
+            foreach ($pendingIds as $id) {
+                $url = $pending[$id]['input']['url'] ?? '';
+                if (is_string($url) && $url !== '') {
+                    $inputHost = strtolower((string) wp_parse_url($url, PHP_URL_HOST));
+                    if ($inputHost !== '' && $inputHost === $normalizedTrust) {
+                        $matchedHost = true;
+                        break;
+                    }
+                }
+            }
+            if ($matchedHost) {
+                do_action('gds-assistant/approve_with_trust', $normalizedTrust);
+            }
         }
 
         $newResults = [];
@@ -965,8 +1049,9 @@ class ChatEndpoint
             }
             $onEvent('tool_result', $resultEvent);
 
+            $encoded = json_encode($resultContent, JSON_INVALID_UTF8_SUBSTITUTE);
             $newResults[$id] = [
-                'content' => json_encode($resultContent),
+                'content' => $encoded !== false ? $encoded : '{"error":"Failed to serialize tool result"}',
                 'is_error' => $isError,
             ];
         }
@@ -1049,18 +1134,38 @@ class ChatEndpoint
         string $conversationUuid = '',
         int $userId = 0,
     ): array {
-        // Map originating tool_use blocks (id → name + input) for audit.
+        // Map originating tool_use blocks (id → name + input) for audit, and
+        // collect ONLY IDs that currently hold a `pending_client` stub so
+        // clients cannot overwrite historical or server tool_result blocks.
         $toolUses = [];
+        $pendingClientIds = [];
         foreach ($storedMessages as $msg) {
-            if (($msg['role'] ?? '') !== 'assistant' || ! is_array($msg['content'] ?? null)) {
+            if (! is_array($msg['content'] ?? null)) {
                 continue;
             }
-            foreach ($msg['content'] as $block) {
-                if (is_array($block) && ($block['type'] ?? '') === 'tool_use') {
-                    $toolUses[$block['id'] ?? ''] = [
-                        'name' => (string) ($block['name'] ?? ''),
-                        'input' => json_decode(json_encode($block['input'] ?? []), true) ?: [],
-                    ];
+            if (($msg['role'] ?? '') === 'assistant') {
+                foreach ($msg['content'] as $block) {
+                    if (is_array($block) && ($block['type'] ?? '') === 'tool_use' && ! empty($block['id'])) {
+                        $toolUses[$block['id']] = [
+                            'name' => (string) ($block['name'] ?? ''),
+                            'input' => json_decode((string) json_encode($block['input'] ?? []), true) ?: [],
+                        ];
+                    }
+                }
+            }
+            if (($msg['role'] ?? '') === 'user') {
+                foreach ($msg['content'] as $block) {
+                    if (! is_array($block) || ($block['type'] ?? '') !== 'tool_result') {
+                        continue;
+                    }
+                    $id = (string) ($block['tool_use_id'] ?? '');
+                    if ($id === '') {
+                        continue;
+                    }
+                    $decoded = is_string($block['content'] ?? null) ? json_decode($block['content'], true) : null;
+                    if (is_array($decoded) && ($decoded['status'] ?? '') === 'pending_client') {
+                        $pendingClientIds[$id] = true;
+                    }
                 }
             }
         }
@@ -1069,7 +1174,7 @@ class ChatEndpoint
         $auditLog = new AuditLog;
         foreach ($clientResults as $clientResult) {
             $toolUseId = (string) ($clientResult['tool_use_id'] ?? '');
-            if ($toolUseId === '') {
+            if ($toolUseId === '' || ! isset($pendingClientIds[$toolUseId])) {
                 continue;
             }
             $isError = ! empty($clientResult['is_error']);
@@ -1092,13 +1197,14 @@ class ChatEndpoint
                 'is_error' => $isError,
             ]);
 
+            $encoded = json_encode($resultContent, JSON_INVALID_UTF8_SUBSTITUTE);
             $resolved[$toolUseId] = [
-                'content' => json_encode($resultContent),
+                'content' => $encoded !== false ? $encoded : '{"error":"Failed to serialize client tool result"}',
                 'is_error' => $isError,
             ];
         }
 
-        // Splice resolved results into their pending_client stubs.
+        // Splice resolved results ONLY into their pending_client stubs.
         foreach ($storedMessages as &$msg) {
             if (! is_array($msg['content'] ?? null)) {
                 continue;
@@ -1108,7 +1214,11 @@ class ChatEndpoint
                     continue;
                 }
                 $id = $block['tool_use_id'] ?? '';
-                if (isset($resolved[$id])) {
+                if (! isset($resolved[$id])) {
+                    continue;
+                }
+                $decoded = is_string($block['content'] ?? null) ? json_decode($block['content'], true) : null;
+                if (is_array($decoded) && ($decoded['status'] ?? '') === 'pending_client') {
                     $block['content'] = $resolved[$id]['content'];
                     $block['is_error'] = $resolved[$id]['is_error'];
                 }
@@ -1235,8 +1345,10 @@ class ChatEndpoint
                 if (($block['type'] ?? '') === 'server_tool_use' && isset($block['input']) && $block['input'] === []) {
                     $block['input'] = new \stdClass;
                 }
-                // Strip provider-specific metadata that other providers reject
-                unset($block['_thought_signature']);
+                // Strip internal transient flags; keep _thought_signature in
+                // stored history for Gemini 2.5+/3 (non-Gemini providers strip
+                // it in their own request converters).
+                unset($block['_malformed_json']);
 
                 return $block;
             }, $msg['content']);
@@ -1473,6 +1585,13 @@ class ChatEndpoint
 
     private function startSSE(): void
     {
+        // Release any active PHP session lock so concurrent requests from the
+        // same user (e.g. REST calls, admin navigation) aren't blocked while
+        // the SSE stream stays open.
+        if (session_status() === PHP_SESSION_ACTIVE) {
+            session_write_close();
+        }
+
         while (ob_get_level()) {
             ob_end_clean();
         }

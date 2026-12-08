@@ -62,9 +62,15 @@ class DestructiveGuard
         }
 
         // Memory is injected into the system prompt for every future
-        // conversation. Gating saves blocks prompt-injected tool output from
-        // silently persisting instructions ("memory poisoning").
-        if ($abilityName === 'assistant/memory-save') {
+        // conversation. Gating saves and deletes blocks prompt-injected tool
+        // output from silently poisoning or wiping site-wide memory.
+        if ($abilityName === 'assistant/memory-save' || $abilityName === 'assistant/memory-forget') {
+            return true;
+        }
+
+        // Skills are shared prompt templates available to every user via /slug
+        // (and may be scheduled by admins). Gate mutations against prompt injection.
+        if ($abilityName === 'assistant/skills-create' || $abilityName === 'assistant/skills-update') {
             return true;
         }
 

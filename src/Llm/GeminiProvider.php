@@ -26,7 +26,7 @@ class GeminiProvider implements LlmProviderInterface
      */
     protected function apiUrl(): string
     {
-        return self::API_BASE."/{$this->model}:streamGenerateContent?alt=sse&key={$this->apiKey}";
+        return self::API_BASE."/{$this->model}:streamGenerateContent?alt=sse";
     }
 
     public function stream(
@@ -70,15 +70,25 @@ class GeminiProvider implements LlmProviderInterface
 
         $contentBlocks = [];
         $currentIndex = -1;
+        $lastUsage = null;
+        $usageEmitted = false;
 
         $stream = SseStreamReader::stream(
             $url,
-            ['Content-Type: application/json'],
+            [
+                'Content-Type: application/json',
+                'x-goog-api-key: '.$this->apiKey,
+            ],
             (string) json_encode($payload),
-            function (array $event) use (&$contentBlocks, &$currentIndex, $onEvent) {
-                $this->processChunk($event, $contentBlocks, $currentIndex, $onEvent);
+            function (array $event) use (&$contentBlocks, &$currentIndex, &$lastUsage, &$usageEmitted, $onEvent) {
+                $this->processChunk($event, $contentBlocks, $currentIndex, $onEvent, $lastUsage, $usageEmitted);
             },
         );
+
+        // Emit final cumulative usage once after stream ends if not already emitted on finishReason.
+        if (! $usageEmitted && is_array($lastUsage)) {
+            $onEvent('usage', $lastUsage);
+        }
 
         if ($stream['curlError'] !== '') {
             $onEvent('error', ['message' => 'curl error: '.$stream['curlError']]);
@@ -94,12 +104,15 @@ class GeminiProvider implements LlmProviderInterface
      * @param  array<string, mixed>  $event
      * @param  array<array<string, mixed>>  $contentBlocks
      * @param  callable(string, array<string, mixed>): void  $onEvent
+     * @param  array<string, int>|null  $lastUsage
      */
     private function processChunk(
         array $event,
         array &$contentBlocks,
         int &$currentIndex,
         callable $onEvent,
+        ?array &$lastUsage = null,
+        bool &$usageEmitted = false,
     ): void {
         $parts = $event['candidates'][0]['content']['parts'] ?? [];
 
@@ -142,24 +155,29 @@ class GeminiProvider implements LlmProviderInterface
             }
         }
 
-        // Usage info
-        // Usage info. Gemini 2.5+ has implicit caching — automatically caches
-        // repeated prefixes at 90% discount. cachedContentTokenCount reflects
-        // how many prompt tokens were served from cache (if any).
+        // Gemini sends cumulative usageMetadata on every chunk; only track the
+        // latest snapshot and emit it once when the stream finishes (fixes
+        // 10x-50x token overcounting across streaming chunks).
         $usage = $event['usageMetadata'] ?? null;
-        if ($usage) {
-            $onEvent('usage', [
-                'input_tokens' => $usage['promptTokenCount'] ?? 0,
-                'output_tokens' => $usage['candidatesTokenCount'] ?? 0,
-                'cache_read_tokens' => $usage['cachedContentTokenCount'] ?? 0,
+        if (is_array($usage)) {
+            $lastUsage = [
+                'input_tokens' => (int) ($usage['promptTokenCount'] ?? 0),
+                'output_tokens' => (int) ($usage['candidatesTokenCount'] ?? 0),
+                'cache_read_tokens' => (int) ($usage['cachedContentTokenCount'] ?? 0),
                 'cache_write_tokens' => 0,
-            ]);
+            ];
         }
 
         // Finish reason
         $finishReason = $event['candidates'][0]['finishReason'] ?? null;
-        if ($finishReason === 'STOP') {
-            $onEvent('message_stop', ['stop_reason' => 'end_turn']);
+        if ($finishReason !== null) {
+            if (! $usageEmitted && is_array($lastUsage)) {
+                $onEvent('usage', $lastUsage);
+                $usageEmitted = true;
+            }
+            if ($finishReason === 'STOP' || $finishReason === 'MAX_TOKENS') {
+                $onEvent('message_stop', ['stop_reason' => 'end_turn']);
+            }
         }
     }
 
@@ -172,6 +190,19 @@ class GeminiProvider implements LlmProviderInterface
     private static function convertMessages(array $messages): array
     {
         $contents = [];
+        // Map tool_use_id → function name so functionResponse.name gets the
+        // real function name instead of the opaque tool_use_id.
+        $toolNamesById = [];
+        foreach ($messages as $m) {
+            if (($m['role'] ?? '') !== 'assistant' || ! is_array($m['content'] ?? null)) {
+                continue;
+            }
+            foreach ($m['content'] as $b) {
+                if (is_array($b) && ($b['type'] ?? '') === 'tool_use' && ! empty($b['id']) && ! empty($b['name'])) {
+                    $toolNamesById[(string) $b['id']] = (string) $b['name'];
+                }
+            }
+        }
 
         foreach ($messages as $msg) {
             $role = $msg['role'] ?? 'user';
@@ -211,16 +242,13 @@ class GeminiProvider implements LlmProviderInterface
                     } elseif ($type === 'image') {
                         $source = $block['source'] ?? [];
                         if (($source['type'] ?? '') === 'url') {
-                            // Download and inline — Gemini can't fetch arbitrary URLs
-                            $imageData = @file_get_contents($source['url']);
-                            if ($imageData) {
-                                // pathinfo returns '' when there's no extension — fall back to jpeg.
-                                $ext = pathinfo(parse_url($source['url'], PHP_URL_PATH) ?: '', PATHINFO_EXTENSION) ?: 'jpeg';
-                                $mimeType = 'image/'.$ext;
+                            // Download safely (SSRF-protected) and inline — Gemini can't fetch arbitrary URLs.
+                            $fetched = SafeImageFetcher::fetch((string) ($source['url'] ?? ''));
+                            if ($fetched !== null) {
                                 $parts[] = [
                                     'inlineData' => [
-                                        'mimeType' => $mimeType,
-                                        'data' => base64_encode($imageData),
+                                        'mimeType' => $fetched['media_type'],
+                                        'data' => $fetched['data'],
                                     ],
                                 ];
                             }
@@ -233,18 +261,6 @@ class GeminiProvider implements LlmProviderInterface
                             ];
                         }
                     } elseif ($type === 'tool_result') {
-                        // Gemini requires functionResponse.response to be a
-                        // dict (StructValue), not a list or scalar. Our tool
-                        // results can be any shape — wrap non-dicts in
-                        // {"result": ...} so the payload always validates.
-                        //
-                        // MessageLoop also truncates large JSON at 20k chars
-                        // by raw substring slice, which produces INVALID
-                        // JSON. If decode fails, fall back to sending the
-                        // raw content as a string so the LLM at least sees
-                        // what it can instead of receiving null.
-                        // `content` is normally a non-empty JSON string;
-                        // missing/empty falls through as an empty object.
                         $raw = (string) ($block['content'] ?? '');
                         if ($raw === '') {
                             $decoded = [];
@@ -257,9 +273,10 @@ class GeminiProvider implements LlmProviderInterface
                                 $decoded = ['result' => $decoded];
                             }
                         }
+                        $toolUseId = (string) ($block['tool_use_id'] ?? '');
                         $parts[] = [
                             'functionResponse' => [
-                                'name' => $block['tool_use_id'] ?? '',
+                                'name' => $toolNamesById[$toolUseId] ?? $toolUseId,
                                 'response' => $decoded,
                             ],
                         ];

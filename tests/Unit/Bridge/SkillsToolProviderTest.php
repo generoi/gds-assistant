@@ -129,4 +129,38 @@ class SkillsToolProviderTest extends TestCase
         $this->assertWPError($result);
         $this->assertEquals('forbidden', $result->get_error_code());
     }
+
+    public function test_non_admin_cannot_schedule_or_edit_scheduled_skill(): void
+    {
+        // Editor cannot create a scheduled skill.
+        $createRes = $this->provider->executeTool('assistant__skills-create', [
+            'title' => 'Scheduled Attempt',
+            'prompt' => 'Run hourly',
+            'schedule' => 'hourly',
+        ]);
+        $this->assertWPError($createRes);
+        $this->assertSame('forbidden', $createRes->get_error_code());
+
+        // Create an admin-owned scheduled skill.
+        $adminId = $this->createAdminUser();
+        wp_set_current_user($adminId);
+        $skillRes = $this->provider->executeTool('assistant__skills-create', [
+            'title' => 'Admin Scheduled',
+            'prompt' => 'Safe admin prompt',
+            'schedule' => 'daily',
+        ]);
+        $this->assertIsArray($skillRes);
+        $skillId = $skillRes['id'];
+
+        // Editor must not be able to modify the scheduled admin skill.
+        wp_set_current_user($this->createEditorUser());
+        $updateRes = $this->provider->executeTool('assistant__skills-update', [
+            'id' => $skillId,
+            'prompt' => 'Escalated prompt',
+        ]);
+        $this->assertWPError($updateRes);
+        $this->assertSame('forbidden', $updateRes->get_error_code());
+
+        wp_delete_post($skillId, true);
+    }
 }

@@ -132,6 +132,17 @@ export function Thread({
   const [showSkills, setShowSkills] = useState(false);
   const [showMore, setShowMore] = useState(false);
   const moreRef = useRef<HTMLDivElement | null>(null);
+  const threadRef = useRef<HTMLDivElement | null>(null);
+
+  // Auto-focus composer input once when the thread mounts (never on re-render / streaming tokens).
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      threadRef.current
+        ?.querySelector<HTMLElement>(".gds-assistant__input")
+        ?.focus();
+    }, 100);
+    return () => clearTimeout(timer);
+  }, []);
 
   // Close the "⋯" overflow menu on an outside click.
   useEffect(() => {
@@ -228,18 +239,39 @@ export function Thread({
     });
   }, [threadRuntime]);
 
+  // Only offer "Approve & trust <host>" when every pending approval targets the
+  // exact same trustable host — prevents secretly approving unrelated calls.
+  const uniformTrustHost = (() => {
+    if (!pendingApprovals || pendingApprovals.length === 0) {
+      return null;
+    }
+    const hosts = pendingApprovals.map((p) => p.trustableHost).filter(Boolean);
+    if (hosts.length !== pendingApprovals.length) {
+      return null;
+    }
+    const unique = new Set(hosts);
+    return unique.size === 1 ? hosts[0] || null : null;
+  })();
+
+  const formatApprovalSummary = (p: PendingApproval): string => {
+    const name = (p.toolName || "action").replace("__", "/");
+    if (p.input && typeof p.input === "object" && !Array.isArray(p.input)) {
+      const entries = Object.entries(p.input as Record<string, unknown>)
+        .slice(0, 2)
+        .map(([k, v]) => {
+          const raw = typeof v === "string" ? v : JSON.stringify(v);
+          const short = raw && raw.length > 40 ? `${raw.slice(0, 37)}…` : raw;
+          return `${k}=${short}`;
+        });
+      if (entries.length > 0) {
+        return `${name} (${entries.join(", ")})`;
+      }
+    }
+    return name;
+  };
+
   return (
-    <ThreadPrimitive.Root
-      className="gds-assistant__thread"
-      ref={(el: HTMLDivElement | null) => {
-        // Auto-focus composer input when thread mounts
-        if (el) {
-          setTimeout(() => {
-            el.querySelector<HTMLElement>(".gds-assistant__input")?.focus();
-          }, 100);
-        }
-      }}
-    >
+    <ThreadPrimitive.Root className="gds-assistant__thread" ref={threadRef}>
       {/* Drag-and-double-click are mouse-only affordances on a pure layout
           element — the panel is also keyboard-resizable via the dedicated
           buttons in the header actions, so the static-interaction warning
@@ -444,8 +476,10 @@ export function Thread({
         <div className="gds-assistant__approval-bar">
           <span>
             {pendingApprovals.length === 1
-              ? "Approve this action?"
-              : `${pendingApprovals.length} pending actions — approve all?`}
+              ? `Approve ${formatApprovalSummary(pendingApprovals[0]!)}?`
+              : `Approve ${pendingApprovals.length} actions (${pendingApprovals
+                  .map(formatApprovalSummary)
+                  .join("; ")})?`}
           </span>
           <button
             className="gds-assistant__approval-btn gds-assistant__approval-btn--approve"
@@ -455,13 +489,13 @@ export function Thread({
               ? `Approve (${pendingApprovals.length})`
               : "Approve"}
           </button>
-          {pendingApprovals[0]?.trustableHost && (
+          {uniformTrustHost && (
             <button
               className="gds-assistant__approval-btn gds-assistant__approval-btn--trust"
               onClick={() => onApproveToolCall({ trustHost: true })}
-              title={`Approve and never ask again for ${pendingApprovals[0].trustableHost}`}
+              title={`Approve and never ask again for ${uniformTrustHost}`}
             >
-              Approve & trust {pendingApprovals[0].trustableHost}
+              Approve & trust {uniformTrustHost}
             </button>
           )}
           <button

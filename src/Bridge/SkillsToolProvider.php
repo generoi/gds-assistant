@@ -2,6 +2,8 @@
 
 namespace GeneroWP\Assistant\Bridge;
 
+use GeneroWP\Assistant\Cron\SkillScheduler;
+
 class SkillsToolProvider implements ToolProviderInterface
 {
     private const PREFIX = 'assistant__skills-';
@@ -101,8 +103,11 @@ class SkillsToolProvider implements ToolProviderInterface
      */
     private function createSkill(array $input): array|\WP_Error
     {
-        $title = sanitize_text_field($input['title'] ?? '');
-        $prompt = wp_kses_post($input['prompt'] ?? '');
+        $title = sanitize_text_field((string) ($input['title'] ?? ''));
+        $prompt = wp_kses_post((string) ($input['prompt'] ?? ''));
+        $slug = isset($input['slug']) ? sanitize_title((string) $input['slug']) : '';
+        $description = isset($input['description']) ? sanitize_textarea_field((string) $input['description']) : '';
+
         if (! $title || ! $prompt) {
             return new \WP_Error('invalid_input', 'Title and prompt are required');
         }
@@ -113,12 +118,20 @@ class SkillsToolProvider implements ToolProviderInterface
             return new \WP_Error('invalid_input', 'Prompt too long (max 50000 characters)');
         }
 
+        $schedule = '';
+        if (isset($input['schedule']) && (string) $input['schedule'] !== '') {
+            if (! current_user_can('manage_options')) {
+                return new \WP_Error('forbidden', 'Only administrators can schedule skills.');
+            }
+            $schedule = in_array($input['schedule'], ['hourly', 'daily', 'weekly'], true) ? $input['schedule'] : '';
+        }
+
         $postId = wp_insert_post([
             'post_type' => 'assistant_skill',
-            'post_title' => $input['title'] ?? '',
-            'post_name' => $input['slug'] ?? '',
-            'post_content' => $input['prompt'] ?? '',
-            'post_excerpt' => $input['description'] ?? '',
+            'post_title' => $title,
+            'post_name' => $slug,
+            'post_content' => $prompt,
+            'post_excerpt' => $description,
             'post_status' => 'publish',
         ], true);
 
@@ -127,12 +140,15 @@ class SkillsToolProvider implements ToolProviderInterface
         }
 
         if (! empty($input['model'])) {
-            update_post_meta($postId, '_assistant_model', sanitize_text_field($input['model']));
+            update_post_meta($postId, '_assistant_model', sanitize_text_field((string) $input['model']));
         }
 
-        if (isset($input['schedule'])) {
-            $schedule = in_array($input['schedule'], ['hourly', 'daily', 'weekly'], true) ? $input['schedule'] : '';
+        if ($schedule !== '') {
+            $post = get_post($postId);
             update_post_meta($postId, '_assistant_schedule', $schedule);
+            if ($post) {
+                update_post_meta($postId, SkillScheduler::SCHEDULE_HASH_META, SkillScheduler::computeContentHash($post->post_content));
+            }
         }
 
         $post = get_post($postId);
@@ -153,34 +169,49 @@ class SkillsToolProvider implements ToolProviderInterface
      */
     private function updateSkill(array $input): array|\WP_Error
     {
-        $id = $input['id'] ?? 0;
+        $id = (int) ($input['id'] ?? 0);
         $post = get_post($id);
 
         if (! $post || $post->post_type !== 'assistant_skill') {
             return new \WP_Error('not_found', 'Skill not found');
         }
 
+        if (! current_user_can('edit_post', $id)) {
+            return new \WP_Error('forbidden', 'You do not have permission to edit this skill.');
+        }
+
+        $existingSchedule = (string) get_post_meta($id, '_assistant_schedule', true);
+        if ($existingSchedule !== '' && ! current_user_can('manage_options')) {
+            return new \WP_Error('forbidden', 'Only administrators can edit scheduled skills.');
+        }
+
+        if (isset($input['schedule']) && ! current_user_can('manage_options')) {
+            $requestedSchedule = (string) $input['schedule'];
+            if ($requestedSchedule !== '' && $requestedSchedule !== $existingSchedule) {
+                return new \WP_Error('forbidden', 'Only administrators can schedule skills.');
+            }
+        }
+
         $update = ['ID' => $id];
         if (isset($input['title'])) {
-            $update['post_title'] = $input['title'];
+            $title = sanitize_text_field((string) $input['title']);
+            if ($title === '' || mb_strlen($title) > 200) {
+                return new \WP_Error('invalid_input', 'Title must be between 1 and 200 characters');
+            }
+            $update['post_title'] = $title;
         }
         if (isset($input['slug'])) {
-            $update['post_name'] = $input['slug'];
+            $update['post_name'] = sanitize_title((string) $input['slug']);
         }
         if (isset($input['prompt'])) {
-            $update['post_content'] = $input['prompt'];
+            $prompt = wp_kses_post((string) $input['prompt']);
+            if ($prompt === '' || mb_strlen($prompt) > 50000) {
+                return new \WP_Error('invalid_input', 'Prompt must be between 1 and 50000 characters');
+            }
+            $update['post_content'] = $prompt;
         }
         if (isset($input['description'])) {
-            $update['post_excerpt'] = $input['description'];
-        }
-
-        if (isset($input['model'])) {
-            update_post_meta($id, '_assistant_model', sanitize_text_field($input['model']));
-        }
-
-        if (isset($input['schedule'])) {
-            $schedule = in_array($input['schedule'], ['hourly', 'daily', 'weekly'], true) ? $input['schedule'] : '';
-            update_post_meta($id, '_assistant_schedule', $schedule);
+            $update['post_excerpt'] = sanitize_textarea_field((string) $input['description']);
         }
 
         $result = wp_update_post($update, true);
@@ -188,7 +219,23 @@ class SkillsToolProvider implements ToolProviderInterface
             return $result;
         }
 
+        if (isset($input['model'])) {
+            update_post_meta($id, '_assistant_model', sanitize_text_field((string) $input['model']));
+        }
+
         $post = get_post($id);
+
+        if (isset($input['schedule']) && current_user_can('manage_options')) {
+            $schedule = in_array($input['schedule'], ['hourly', 'daily', 'weekly'], true) ? $input['schedule'] : '';
+            update_post_meta($id, '_assistant_schedule', $schedule);
+            if ($schedule !== '' && $post) {
+                update_post_meta($id, SkillScheduler::SCHEDULE_HASH_META, SkillScheduler::computeContentHash($post->post_content));
+            } else {
+                delete_post_meta($id, SkillScheduler::SCHEDULE_HASH_META);
+            }
+        } elseif ($existingSchedule !== '' && current_user_can('manage_options') && $post) {
+            update_post_meta($id, SkillScheduler::SCHEDULE_HASH_META, SkillScheduler::computeContentHash($post->post_content));
+        }
 
         return [
             'id' => $post->ID,

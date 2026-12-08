@@ -20,10 +20,22 @@ test.describe('Chat tool approval', () => {
     // resolves as denied (neither re-surfaces another approval prompt).
     await page.route('**/gds-assistant/v1/chat', (route) => {
       const body = route.request().postData() || '';
+      let parsed = {};
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        // ignore
+      }
       let response = TOOL_APPROVAL_RESPONSE;
-      if (body.includes('__tool_approved__')) {
+      if (
+        parsed.tool_approval?.approved === true ||
+        body.includes('__tool_approved__')
+      ) {
         response = TOOL_APPROVAL_RESOLVED;
-      } else if (body.includes('__tool_denied__')) {
+      } else if (
+        parsed.tool_approval?.approved === false ||
+        body.includes('__tool_denied__')
+      ) {
         response = TOOL_DENIAL_RESOLVED;
       }
       route.fulfill({
@@ -85,8 +97,17 @@ test.describe('Chat approval rendering', () => {
   test.beforeEach(async ({page}) => {
     await page.route('**/gds-assistant/v1/chat', (route) => {
       const body = route.request().postData() || '';
+      let parsed = {};
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        // ignore
+      }
       let response = TOOL_APPROVAL_DELETE_RESPONSE;
-      if (body.includes('__tool_approved__')) {
+      if (
+        parsed.tool_approval?.approved === true ||
+        body.includes('__tool_approved__')
+      ) {
         response = TOOL_APPROVAL_DELETE_RESOLVED;
       }
       route.fulfill({
@@ -150,8 +171,17 @@ test.describe('Chat approval — single card for tool_use_start + approval', () 
   test.beforeEach(async ({page}) => {
     await page.route('**/gds-assistant/v1/chat', (route) => {
       const body = route.request().postData() || '';
+      let parsed = {};
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        // ignore
+      }
       let response = TOOL_APPROVAL_WITH_USE_START;
-      if (body.includes('__tool_approved__')) {
+      if (
+        parsed.tool_approval?.approved === true ||
+        body.includes('__tool_approved__')
+      ) {
         response = TOOL_APPROVAL_DELETE_RESOLVED;
       }
       route.fulfill({

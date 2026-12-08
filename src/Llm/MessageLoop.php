@@ -2,6 +2,7 @@
 
 namespace GeneroWP\Assistant\Llm;
 
+use GeneroWP\Assistant\Api\TokenBudget;
 use GeneroWP\Assistant\Bridge\AbilitiesToolProvider;
 use GeneroWP\Assistant\Bridge\EditorToolProvider;
 use GeneroWP\Assistant\Bridge\ToolRegistry;
@@ -72,6 +73,22 @@ class MessageLoop
         $tools = $this->toolRegistry->getAllTools();
         $tools = apply_filters('gds-assistant/tools', $tools);
 
+        // Build execution-time allowlist from the filtered tools (including
+        // underscore-for-hyphen aliases) so models can never invoke tools
+        // filtered out by ToolRestrictor or bypass risk/approval checks via aliasing.
+        $allowedTools = [];
+        foreach ($tools as $t) {
+            $tName = (string) ($t['name'] ?? '');
+            if ($tName === '') {
+                continue;
+            }
+            $allowedTools[$tName] = $t;
+            $alias = str_replace('-', '_', $tName);
+            if (! isset($allowedTools[$alias])) {
+                $allowedTools[$alias] = $t;
+            }
+        }
+
         // Track token usage across iterations. All providers now emit
         // unified field names: cache_read_tokens / cache_write_tokens.
         // Explicit (int) casts: a provider that ever emits a string ("1024")
@@ -89,22 +106,45 @@ class MessageLoop
             $onEvent($type, $data);
         };
 
+        $cachedSummary = null;
+        $cachedCutoff = 0;
+        $hitIterationCap = false;
+
         for ($i = 0; $i < $maxIterations; $i++) {
-            // Compress context if conversation is getting long
-            $tokensBefore = ContextCompressor::estimateTokens($messages);
-            $compressed = ContextCompressor::compress($messages, $this->existingSummary);
+            // Mid-loop daily token budget enforcement so a single long loop
+            // cannot blow past the user's cap.
+            if ($i > 0 && $this->userId > 0) {
+                $budget = TokenBudget::budget();
+                if ($budget > 0 && (TokenBudget::usedToday($this->userId) + $this->inputTokens + $this->outputTokens) >= $budget) {
+                    $onEvent('error', ['message' => 'Daily AI token budget reached during this turn.']);
+                    $onEvent('message_stop', ['stop_reason' => 'end_turn']);
+                    break;
+                }
+            }
+
+            // Compress context if conversation is getting long, reusing any
+            // Level-3 summary computed earlier in this loop.
+            $compressed = ContextCompressor::compress(
+                $messages,
+                $this->existingSummary,
+                $cachedSummary,
+                $cachedCutoff,
+            );
             // Providers only accept {role, content}; drop display metadata we
             // carry on stored messages (e.g. per-message `ts` timestamps).
             $messagesForLlm = self::stripMessageMeta($compressed->messages);
-            $tokensAfter = ContextCompressor::estimateTokens($messagesForLlm);
             if ($compressed->summary !== '') {
                 $this->updatedSummary = $compressed->summary;
+            }
+            if ($compressed->summarizedCutoff > 0) {
+                $cachedSummary = $compressed->summary;
+                $cachedCutoff = $compressed->summarizedCutoff;
             }
             // Log compression for debugging but don't show to user — once
             // a conversation is long enough, compression fires every turn
             // and the notices clutter the chat.
-            if ($tokensBefore !== $tokensAfter) {
-                error_log("[gds-assistant] Context compressed: {$tokensBefore} → {$tokensAfter} tokens");
+            if ($compressed->tokensBefore !== $compressed->tokensAfter) {
+                error_log("[gds-assistant] Context compressed: {$compressed->tokensBefore} → {$compressed->tokensAfter} tokens");
             }
 
             $contentBlocks = $this->provider->stream(
@@ -146,22 +186,48 @@ class MessageLoop
             $pendingClient = false;
 
             foreach ($toolUseBlocks as $toolUse) {
-                $toolInput = json_decode(json_encode($toolUse['input'] ?? []), true) ?: [];
+                $rawName = (string) ($toolUse['name'] ?? '');
 
-                // Client-executed editor tools: the server can't touch the open
-                // editor, so stream a client_tool_call, stub the result, and
-                // break — the browser runs the op against @wordpress/data and
-                // POSTs the result back (same round-trip as human approval).
-                if (EditorToolProvider::isClientTool($toolUse['name'])) {
+                // Reject malformed/truncated tool JSON instead of executing `{}`.
+                if (! empty($toolUse['_malformed_json'])) {
+                    $errPayload = ['error' => (string) $toolUse['_malformed_json']];
+                    $onEvent('tool_result', [
+                        'tool_use_id' => $toolUse['id'],
+                        'result' => $errPayload,
+                        'is_error' => true,
+                    ]);
+                    $toolResults[] = [
+                        'type' => 'tool_result',
+                        'tool_use_id' => $toolUse['id'],
+                        'content' => (string) json_encode($errPayload),
+                        'is_error' => true,
+                    ];
+
+                    continue;
+                }
+
+                $toolInput = json_decode((string) json_encode($toolUse['input'] ?? []), true) ?: [];
+
+                // Resolve against the filtered execution-time allowlist BEFORE
+                // risk/approval checks and execution.
+                $toolDef = $allowedTools[$rawName]
+                    ?? $allowedTools[str_replace('-', '_', $rawName)]
+                    ?? null;
+
+                // Client-executed editor tools run in the browser (never server-side).
+                // Allow when present in the allowlist, or when no tools were registered
+                // (unit tests invoking MessageLoop with an empty ToolRegistry).
+                if (EditorToolProvider::isClientTool($rawName) && ($toolDef !== null || empty($tools))) {
+                    $canonicalClientName = $toolDef !== null ? (string) $toolDef['name'] : $rawName;
                     $onEvent('client_tool_call', [
                         'tool_use_id' => $toolUse['id'],
-                        'tool_name' => $toolUse['name'],
+                        'tool_name' => $canonicalClientName,
                         'input' => $toolInput,
                     ]);
                     $toolResults[] = [
                         'type' => 'tool_result',
                         'tool_use_id' => $toolUse['id'],
-                        'content' => json_encode(['status' => 'pending_client', 'tool_name' => $toolUse['name']]),
+                        'content' => (string) json_encode(['status' => 'pending_client', 'tool_name' => $canonicalClientName]),
                         'is_error' => false,
                     ];
                     $pendingClient = true;
@@ -169,17 +235,26 @@ class MessageLoop
                     continue;
                 }
 
-                $abilityName = AbilitiesToolProvider::toAbilityName($toolUse['name']);
-                $isDestructive = $this->isDestructive($abilityName);
+                if ($toolDef === null) {
+                    $errPayload = ['error' => "Tool '{$rawName}' is not available for the current model or session."];
+                    $onEvent('tool_result', [
+                        'tool_use_id' => $toolUse['id'],
+                        'result' => $errPayload,
+                        'is_error' => true,
+                    ]);
+                    $toolResults[] = [
+                        'type' => 'tool_result',
+                        'tool_use_id' => $toolUse['id'],
+                        'content' => (string) json_encode($errPayload),
+                        'is_error' => true,
+                    ];
 
-                // Check if this tool requires user approval (dangerous tools)
-                $toolDef = ['name' => $toolUse['name'], 'description' => ''];
-                foreach ($tools as $t) {
-                    if (($t['name'] ?? '') === $toolUse['name']) {
-                        $toolDef = $t;
-                        break;
-                    }
+                    continue;
                 }
+
+                $canonicalName = (string) $toolDef['name'];
+                $abilityName = AbilitiesToolProvider::toAbilityName($canonicalName);
+                $isDestructive = $this->isDestructive($abilityName);
                 $riskLevel = ToolRestrictor::classifyRisk($toolDef);
 
                 $needsApproval = $riskLevel === 'dangerous' || ($riskLevel === 'moderate' && $isDestructive);
@@ -212,7 +287,11 @@ class MessageLoop
                     $toolResults[] = [
                         'type' => 'tool_result',
                         'tool_use_id' => $toolUse['id'],
-                        'content' => json_encode(['status' => 'pending_approval', 'tool_name' => $abilityName]),
+                        'content' => (string) json_encode([
+                            'status' => 'pending_approval',
+                            'tool_name' => $abilityName,
+                            'canonical_name' => $canonicalName,
+                        ]),
                         'is_error' => false,
                     ];
                     $pendingApproval = true;
@@ -232,7 +311,7 @@ class MessageLoop
                 }
 
                 $result = $this->toolRegistry->executeTool(
-                    $toolUse['name'],
+                    $canonicalName,
                     $toolInput,
                 );
 
@@ -286,10 +365,11 @@ class MessageLoop
                 // blunt substring truncation at 20k chars produced INVALID
                 // JSON, which made Gemini's functionResponse decode fail
                 // and the LLM report "error retrieving the list".
+                $encodedResult = json_encode($resultContent, JSON_INVALID_UTF8_SUBSTITUTE);
                 $toolResults[] = [
                     'type' => 'tool_result',
                     'tool_use_id' => $toolUse['id'],
-                    'content' => json_encode($resultContent),
+                    'content' => $encodedResult !== false ? $encodedResult : '{"error":"Failed to serialize tool result"}',
                     'is_error' => $isError,
                 ];
             }
@@ -303,6 +383,17 @@ class MessageLoop
             if ($pendingApproval || $pendingClient) {
                 break;
             }
+
+            if ($i === $maxIterations - 1) {
+                $hitIterationCap = true;
+            }
+        }
+
+        if ($hitIterationCap) {
+            $onEvent('text_delta', [
+                'text' => "\n\n_Reached the maximum number of tool iterations ({$maxIterations}) for this turn. Send a follow-up message to continue._",
+            ]);
+            $onEvent('message_stop', ['stop_reason' => 'end_turn']);
         }
 
         return $messages;
@@ -326,9 +417,19 @@ class MessageLoop
                     return ['role' => $role, 'content' => $content];
                 }
 
+                $cleanBlocks = [];
+                if (is_array($content)) {
+                    foreach (array_values($content) as $block) {
+                        if (is_array($block)) {
+                            unset($block['_malformed_json']);
+                        }
+                        $cleanBlocks[] = $block;
+                    }
+                }
+
                 return [
                     'role' => $role,
-                    'content' => is_array($content) ? array_values($content) : [],
+                    'content' => $cleanBlocks,
                 ];
             },
             $messages,

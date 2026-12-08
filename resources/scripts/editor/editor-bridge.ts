@@ -416,21 +416,30 @@ function snapshotBefore(
         "meta",
       ] as const;
       const current: Record<string, unknown> = {};
+      const next: Record<string, unknown> = {};
       for (const f of fields) {
         if (f in i) {
           current[f] = ed?.getEditedPostAttribute?.(f) ?? "";
+          next[f] = i[f];
         }
       }
       return {
         kind: "post",
         before: JSON.stringify(current, null, 2),
-        after: JSON.stringify(i, null, 2),
+        after: JSON.stringify(next, null, 2),
         summary: "Update post fields",
       };
     }
     case "editor__recover_block": {
       const i = input as RecoverBlockInput;
-      const ids = Array.isArray(i.client_ids) ? i.client_ids : [];
+      let ids: string[];
+      if (Array.isArray(i.client_ids)) {
+        ids = i.client_ids;
+      } else if (i.client_id) {
+        ids = [i.client_id];
+      } else {
+        ids = [];
+      }
       return {
         kind: "recover",
         before: ids.map(blockText).filter(Boolean).join("\n\n"),
@@ -932,6 +941,19 @@ function replaceBlocks(input: ReplaceBlocksInput = {}): EditorToolResult {
     };
   }
 
+  if (ids.length > 1) {
+    const firstRoot = be.getBlockRootClientId?.(ids[0]!) ?? "";
+    const mixedRoot = ids.some(
+      (id) => (be.getBlockRootClientId?.(id) ?? "") !== firstRoot,
+    );
+    if (mixedRoot) {
+      return {
+        error:
+          "All client_ids in editor__replace_blocks must belong to the same parent block.",
+      };
+    }
+  }
+
   const { parsed, issues } = parseValidated(markup);
   if (issues.length) {
     return { error: "Invalid block markup", issues };
@@ -1001,9 +1023,17 @@ function insertBlocks(input: InsertBlocksInput = {}): EditorToolResult {
   }
 
   const be = wpData()!.select("core/block-editor")!;
+  const afterId = input.after_client_id;
+
+  if (afterId && !be.getBlock?.(afterId)) {
+    return {
+      error:
+        "Block after_client_id no longer exists — call editor__read_selection again.",
+    };
+  }
+
   const dispatch = wpData()!.dispatch("core/block-editor");
   const newIds = parsed.map((b) => b.clientId);
-  const afterId = input.after_client_id;
 
   if (afterId) {
     const rootId = be.getBlockRootClientId?.(afterId) ?? "";
@@ -1261,9 +1291,51 @@ interface DomElementSummary {
   visible: boolean;
 }
 
+function editorQueryRoots(): Array<Document | Element> {
+  const roots: Array<Document | Element> = [];
+  const skeleton = document.querySelector(".interface-interface-skeleton");
+  if (skeleton) {
+    roots.push(skeleton);
+  }
+  const cvs = document.querySelector<HTMLIFrameElement>(
+    'iframe[name="editor-canvas"]',
+  );
+  if (cvs?.contentDocument) {
+    roots.push(cvs.contentDocument);
+  }
+  return roots;
+}
+
+const EXCLUDED_DOM_TAGS = new Set(["script", "style", "noscript"]);
+const SENSITIVE_FIELD_RE = /nonce|token|secret|password|key/i;
+
+function isExcludedDomElement(el: Element): boolean {
+  const tag = el.tagName.toLowerCase();
+  if (EXCLUDED_DOM_TAGS.has(tag)) {
+    return true;
+  }
+  if (tag === "input") {
+    const type = (el.getAttribute("type") || "").toLowerCase();
+    if (type === "password" || type === "hidden") {
+      return true;
+    }
+  }
+  return false;
+}
+
+function shouldOmitElementValue(el: Element): boolean {
+  const type = (el.getAttribute("type") || "").toLowerCase();
+  if (type === "password" || type === "hidden") {
+    return true;
+  }
+  const name = el.getAttribute("name") || "";
+  const id = el.id || "";
+  return SENSITIVE_FIELD_RE.test(name) || SENSITIVE_FIELD_RE.test(id);
+}
+
 // Read-only: find elements by CSS selector so the model can locate settings,
-// fields or panels (e.g. "where is this setting?"). Searches the editor canvas
-// iframe too. Never writes.
+// fields or panels (e.g. "where is this setting?"). Scoped to the editor
+// skeleton and canvas iframe, excluding scripts/styles/sensitive inputs. Never writes.
 function queryDom(input: QueryDomInput = {}): EditorToolResult {
   const selector = input.selector;
   if (!selector) {
@@ -1274,10 +1346,10 @@ function queryDom(input: QueryDomInput = {}): EditorToolResult {
   // Same numeric clamp every iteration uses; computed lazily so we don't
   // burn it on the early-return branch when querySelectorAll throws.
   let limit = 0;
-  for (const doc of editorDocs()) {
+  for (const root of editorQueryRoots()) {
     let nodes: NodeListOf<Element>;
     try {
-      nodes = doc.querySelectorAll(selector);
+      nodes = root.querySelectorAll(selector);
     } catch (e) {
       return { error: `Invalid selector: ${(e as Error).message}` };
     }
@@ -1288,8 +1360,12 @@ function queryDom(input: QueryDomInput = {}): EditorToolResult {
       if (out.length >= limit) {
         break;
       }
+      if (isExcludedDomElement(el)) {
+        continue;
+      }
       const r = el.getBoundingClientRect();
       const inputEl = el as HTMLInputElement;
+      const omitValue = shouldOmitElementValue(el);
       out.push({
         tag: el.tagName.toLowerCase(),
         id: el.id || undefined,
@@ -1303,7 +1379,7 @@ function queryDom(input: QueryDomInput = {}): EditorToolResult {
         aria_label: el.getAttribute?.("aria-label") || undefined,
         role: el.getAttribute?.("role") || undefined,
         text: capText(el.textContent),
-        value: "value" in el ? capText(inputEl.value) : undefined,
+        value: !omitValue && "value" in el ? capText(inputEl.value) : undefined,
         visible: !!(r.width || r.height),
       });
     }
@@ -1319,11 +1395,18 @@ function focusElement(input: FocusInput = {}): EditorToolResult {
     return { error: "Provide a CSS selector." };
   }
   let el: HTMLElement | null = null;
-  for (const doc of editorDocs()) {
+  for (const root of editorQueryRoots()) {
+    let nodes: NodeListOf<HTMLElement>;
     try {
-      el = doc.querySelector<HTMLElement>(selector);
+      nodes = root.querySelectorAll<HTMLElement>(selector);
     } catch (e) {
       return { error: `Invalid selector: ${(e as Error).message}` };
+    }
+    for (const candidate of Array.from(nodes)) {
+      if (!isExcludedDomElement(candidate)) {
+        el = candidate;
+        break;
+      }
     }
     if (el) {
       break;

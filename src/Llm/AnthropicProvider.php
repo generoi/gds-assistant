@@ -90,6 +90,7 @@ class AnthropicProvider implements LlmProviderInterface
         $contentBlocks = [];
         $currentIndex = -1;
         $inputJsonBuffer = '';
+        $startUsage = [];
 
         $headers = [
             'Content-Type: application/json',
@@ -104,7 +105,7 @@ class AnthropicProvider implements LlmProviderInterface
             self::API_URL,
             $headers,
             (string) json_encode($payload),
-            function (array $event) use (&$contentBlocks, &$currentIndex, &$inputJsonBuffer, $onEvent) {
+            function (array $event) use (&$contentBlocks, &$currentIndex, &$inputJsonBuffer, &$startUsage, $onEvent) {
                 // Anthropic events always carry `type`; anything else is
                 // garbage we can't route.
                 if (! isset($event['type'])) {
@@ -116,6 +117,7 @@ class AnthropicProvider implements LlmProviderInterface
                     $currentIndex,
                     $inputJsonBuffer,
                     $onEvent,
+                    $startUsage,
                 );
             },
         );
@@ -134,6 +136,7 @@ class AnthropicProvider implements LlmProviderInterface
      * @param  array<string, mixed>  $event
      * @param  array<array<string, mixed>>  $contentBlocks
      * @param  callable(string, array<string, mixed>): void  $onEvent
+     * @param  array<string, int>  $startUsage
      */
     private function processEvent(
         array $event,
@@ -141,8 +144,20 @@ class AnthropicProvider implements LlmProviderInterface
         int &$currentIndex,
         string &$inputJsonBuffer,
         callable $onEvent,
+        array &$startUsage = [],
     ): void {
         switch ($event['type']) {
+            case 'message_start':
+                $usage = $event['message']['usage'] ?? null;
+                if (is_array($usage)) {
+                    $startUsage = [
+                        'input_tokens' => (int) ($usage['input_tokens'] ?? 0),
+                        'cache_read_input_tokens' => (int) ($usage['cache_read_input_tokens'] ?? 0),
+                        'cache_creation_input_tokens' => (int) ($usage['cache_creation_input_tokens'] ?? 0),
+                    ];
+                }
+                break;
+
             case 'content_block_start':
                 $currentIndex = $event['index'];
                 $block = $event['content_block'];
@@ -195,9 +210,18 @@ class AnthropicProvider implements LlmProviderInterface
 
             case 'content_block_stop':
                 if (isset($contentBlocks[$currentIndex]) && ($contentBlocks[$currentIndex]['type'] ?? '') === 'tool_use') {
-                    $parsed = json_decode($inputJsonBuffer, true);
-                    // Must be an object (not array) for the Anthropic API — {} not []
-                    $contentBlocks[$currentIndex]['input'] = $parsed ?: new \stdClass;
+                    if ($inputJsonBuffer === '') {
+                        $contentBlocks[$currentIndex]['input'] = new \stdClass;
+                    } else {
+                        $parsed = json_decode($inputJsonBuffer, true);
+                        if (json_last_error() !== JSON_ERROR_NONE || ! is_array($parsed)) {
+                            $contentBlocks[$currentIndex]['input'] = new \stdClass;
+                            $contentBlocks[$currentIndex]['_malformed_json'] = 'Tool call JSON was malformed or truncated.';
+                        } else {
+                            // Must be an object (not empty array) for the Anthropic API — {} not []
+                            $contentBlocks[$currentIndex]['input'] = $parsed ?: new \stdClass;
+                        }
+                    }
                 }
                 $inputJsonBuffer = '';
                 break;
@@ -210,15 +234,18 @@ class AnthropicProvider implements LlmProviderInterface
 
             case 'message_delta':
                 if (isset($event['usage'])) {
-                    $uncached = $event['usage']['input_tokens'] ?? 0;
-                    $cacheRead = $event['usage']['cache_read_input_tokens'] ?? 0;
-                    $cacheWrite = $event['usage']['cache_creation_input_tokens'] ?? 0;
+                    // Anthropic sends input_tokens / cache_* in message_start
+                    // and typically only output_tokens in message_delta; merge
+                    // both so input and cache tokens are never lost.
+                    $uncached = (int) ($event['usage']['input_tokens'] ?? $startUsage['input_tokens'] ?? 0);
+                    $cacheRead = (int) ($event['usage']['cache_read_input_tokens'] ?? $startUsage['cache_read_input_tokens'] ?? 0);
+                    $cacheWrite = (int) ($event['usage']['cache_creation_input_tokens'] ?? $startUsage['cache_creation_input_tokens'] ?? 0);
                     $onEvent('usage', [
                         // Normalize: input_tokens = total (uncached + cached),
                         // matching OpenAI/Gemini convention so the frontend has
                         // one consistent formula across all providers.
                         'input_tokens' => $uncached + $cacheRead + $cacheWrite,
-                        'output_tokens' => $event['usage']['output_tokens'] ?? 0,
+                        'output_tokens' => (int) ($event['usage']['output_tokens'] ?? 0),
                         'cache_read_tokens' => $cacheRead,
                         'cache_write_tokens' => $cacheWrite,
                     ]);
@@ -295,34 +322,43 @@ class AnthropicProvider implements LlmProviderInterface
                 return $msg;
             }
 
-            $msg['content'] = array_map(function ($block) {
-                if (($block['type'] ?? '') !== 'image') {
-                    return $block;
+            $converted = [];
+            foreach ($msg['content'] as $block) {
+                if (is_array($block)) {
+                    // Strip provider-specific metadata that Anthropic rejects.
+                    unset($block['_thought_signature'], $block['_malformed_json']);
+                }
+
+                if (! is_array($block) || ($block['type'] ?? '') !== 'image') {
+                    $converted[] = $block;
+
+                    continue;
                 }
 
                 $source = $block['source'] ?? [];
                 if (($source['type'] ?? '') !== 'url') {
-                    return $block;
+                    $converted[] = $block;
+
+                    continue;
                 }
 
-                $url = $source['url'] ?? '';
-                $imageData = @file_get_contents($url);
-                if (! $imageData) {
-                    return $block;
+                $url = (string) ($source['url'] ?? '');
+                $fetched = SafeImageFetcher::fetch($url);
+                if ($fetched === null) {
+                    continue;
                 }
 
-                $finfo = new \finfo(FILEINFO_MIME_TYPE);
-                $mediaType = $finfo->buffer($imageData) ?: 'image/jpeg';
-
-                return [
+                $converted[] = [
                     'type' => 'image',
                     'source' => [
                         'type' => 'base64',
-                        'media_type' => $mediaType,
-                        'data' => base64_encode($imageData),
+                        'media_type' => $fetched['media_type'],
+                        'data' => $fetched['data'],
                     ],
                 ];
-            }, $msg['content']);
+            }
+
+            $msg['content'] = $converted;
 
             return $msg;
         }, $messages);

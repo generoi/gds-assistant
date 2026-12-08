@@ -14,7 +14,7 @@ class AuditLog
     }
 
     /** Bump when the schema changes so existing installs migrate via dbDelta. */
-    private const DB_VERSION = 2;
+    private const DB_VERSION = 3;
 
     private const DB_VERSION_OPTION = 'gds_assistant_audit_db_version';
 
@@ -41,7 +41,9 @@ class AuditLog
             created_at datetime NOT NULL,
             PRIMARY KEY  (id),
             KEY idx_user_created (user_id, created_at),
-            KEY idx_conversation (conversation_uuid)
+            KEY idx_conversation (conversation_uuid),
+            KEY idx_user_reversible (user_id, is_error, id),
+            KEY idx_created_at (created_at)
         ) $charset;";
 
         require_once ABSPATH.'wp-admin/includes/upgrade.php';
@@ -79,13 +81,18 @@ class AuditLog
 
         $resultJson = null;
         if ($result !== null) {
-            $resultJson = is_wp_error($result)
-                ? json_encode(['error' => $result->get_error_message()])
-                : json_encode($result);
+            $encodedResult = is_wp_error($result)
+                ? json_encode(['error' => $result->get_error_message()], JSON_INVALID_UTF8_SUBSTITUTE)
+                : json_encode($result, JSON_INVALID_UTF8_SUBSTITUTE);
 
-            // Cap stored result size at 100KB
-            if (strlen($resultJson) > 100000) {
-                $resultJson = substr($resultJson, 0, 100000).'...[truncated]';
+            if ($encodedResult === false) {
+                $resultJson = json_encode(['error' => 'Failed to serialize tool result']);
+            } else {
+                $resultJson = $encodedResult;
+                // Cap stored result size at 100KB
+                if (strlen($resultJson) > 100000) {
+                    $resultJson = substr($resultJson, 0, 100000).'...[truncated]';
+                }
             }
         }
 
@@ -93,17 +100,22 @@ class AuditLog
         // non-undoable rather than bloating the table.
         $undoJson = null;
         if ($undoState !== null) {
-            $candidate = json_encode($undoState);
+            $candidate = json_encode($undoState, JSON_INVALID_UTF8_SUBSTITUTE);
             if ($candidate !== false && strlen($candidate) <= self::MAX_UNDO_BYTES) {
                 $undoJson = $candidate;
             }
+        }
+
+        $inputJson = json_encode($input, JSON_INVALID_UTF8_SUBSTITUTE);
+        if ($inputJson === false) {
+            $inputJson = '{}';
         }
 
         $wpdb->insert(self::tableName(), [
             'conversation_uuid' => $conversationUuid,
             'user_id' => $userId,
             'tool_name' => $toolName,
-            'tool_input' => json_encode($input),
+            'tool_input' => $inputJson,
             'tool_result' => $resultJson,
             'undo_state' => $undoJson,
             'is_error' => (int) $isError,

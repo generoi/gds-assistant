@@ -30,6 +30,10 @@ export interface PendingApproval {
 }
 
 export interface AssistantModalProps {
+  /** Controlled open state owned by App/AssistantShell. */
+  open: boolean;
+  /** Called whenever the modal opens or closes. */
+  onOpenChange: (open: boolean) => void;
   /** Start a fresh conversation (clears the current thread state). */
   onNewChat: () => void;
   /** Resume a stored conversation by uuid. */
@@ -61,6 +65,8 @@ export interface AssistantModalProps {
 // Uses assistant-ui primitives for full control over rendering — see
 // AssistantModalProps for the wiring surface.
 export function AssistantModal({
+  open,
+  onOpenChange,
   onNewChat,
   onLoadConversation,
   systemContext,
@@ -88,29 +94,16 @@ export function AssistantModal({
     [undoableActions, onUndo, onRetry, retryingIds, pendingApprovals],
   );
 
-  // Persist open/closed state so the panel reopens itself after a full-page
-  // wp-admin navigation. Root is uncontrolled (Cmd+K and resume click the
-  // trigger), so defaultOpen seeds the initial state on mount and onOpenChange
-  // records every subsequent toggle.
-  const initialOpen = useMemo(() => {
-    try {
-      return localStorage.getItem("gds-assistant-open") === "1";
-    } catch {
-      return false;
-    }
-  }, []);
-  const handleOpenChange = useCallback((open: boolean) => {
-    try {
-      localStorage.setItem("gds-assistant-open", open ? "1" : "0");
-    } catch {
-      // Ignore storage failures (private mode, quota).
-    }
-  }, []);
-
-  // Keyboard shortcut: Cmd+K / Ctrl+K to toggle modal
-  // Also open when a conversation is resumed
-  const triggerRef = useRef<HTMLButtonElement | null>(null);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  // Active drag/resize document-listener cleanup so unmounting mid-drag never leaks.
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      activeDragCleanupRef.current?.();
+      activeDragCleanupRef.current = null;
+    };
+  }, []);
 
   // Track moved state in React so the --moved class is part of the
   // className prop — React strips DOM classes that aren't in the prop
@@ -194,9 +187,15 @@ export function AssistantModal({
         const { top, left } = clamp(startTop + dy, startLeft + dx);
         applyPanelPosition(panel, top, left);
       };
-      const onUp = () => {
+      const cleanup = () => {
         document.removeEventListener("mousemove", onMove);
         document.removeEventListener("mouseup", onUp);
+        if (activeDragCleanupRef.current === cleanup) {
+          activeDragCleanupRef.current = null;
+        }
+      };
+      const onUp = () => {
+        cleanup();
         try {
           const r = panel.getBoundingClientRect();
           localStorage.setItem(
@@ -207,6 +206,8 @@ export function AssistantModal({
           // noop
         }
       };
+      activeDragCleanupRef.current?.();
+      activeDragCleanupRef.current = cleanup;
       document.addEventListener("mousemove", onMove);
       document.addEventListener("mouseup", onUp);
     },
@@ -233,79 +234,79 @@ export function AssistantModal({
   }, []);
 
   // Resize handle drag logic. The handle sits in the TOP-LEFT corner of
-  // the panel since the panel is anchored bottom-right — dragging up/left
-  // grows outward in both dimensions naturally.
-  const onResizeStart = useCallback((e: React.MouseEvent<HTMLDivElement>) => {
-    e.preventDefault();
-    const panel = panelRef.current;
-    if (!panel) {
-      return;
-    }
-    const startX = e.clientX;
-    const startY = e.clientY;
-    const rect = panel.getBoundingClientRect();
-    const startW = rect.width;
-    const startH = rect.height;
+  // the panel — when anchored bottom-right, growing width/height expands
+  // up/left naturally; when moved (anchored top-left), shift top/left by
+  // the delta so the bottom-right corner stays pinned in place.
+  const onResizeStart = useCallback(
+    (e: React.MouseEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const panel = panelRef.current;
+      if (!panel) {
+        return;
+      }
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const rect = panel.getBoundingClientRect();
+      const startW = rect.width;
+      const startH = rect.height;
+      const startTop = rect.top;
+      const startLeft = rect.left;
+      const moved = isMoved;
 
-    const onMove = (ev: MouseEvent) => {
-      // Anchored bottom-right, so dragging LEFT increases width and
-      // dragging UP increases height.
-      const dx = startX - ev.clientX;
-      const dy = startY - ev.clientY;
-      const maxW = window.innerWidth - 48;
-      const maxH = window.innerHeight - 120;
-      const w = Math.max(320, Math.min(maxW, startW + dx));
-      const h = Math.max(400, Math.min(maxH, startH + dy));
-      panel.style.width = `${w}px`;
-      panel.style.height = `${h}px`;
-    };
-    const onUp = () => {
-      document.removeEventListener("mousemove", onMove);
-      document.removeEventListener("mouseup", onUp);
-      try {
-        localStorage.setItem(
-          "gds-assistant-panel-size",
-          JSON.stringify({
-            width: panel.offsetWidth,
-            height: panel.offsetHeight,
-          }),
-        );
-      } catch {
-        // Private browsing etc. — non-fatal.
-      }
-    };
-    document.addEventListener("mousemove", onMove);
-    document.addEventListener("mouseup", onUp);
-  }, []);
-  useEffect(() => {
-    const handler = (e: KeyboardEvent) => {
-      if ((e.metaKey || e.ctrlKey) && e.key === "k") {
-        e.preventDefault();
-        triggerRef.current?.click();
-      }
-    };
-    // Open modal when resume event fires
-    const resumeHandler = () => {
-      // Small delay to let loadConversation complete first
-      setTimeout(() => triggerRef.current?.click(), 100);
-    };
-    window.addEventListener("gds-assistant-resume", resumeHandler);
-    document.addEventListener("keydown", handler);
-    return () => {
-      document.removeEventListener("keydown", handler);
-      window.removeEventListener("gds-assistant-resume", resumeHandler);
-    };
-  }, []);
+      const onMove = (ev: MouseEvent) => {
+        const dx = startX - ev.clientX;
+        const dy = startY - ev.clientY;
+        const maxW = window.innerWidth - 48;
+        const maxH = window.innerHeight - 120;
+        const w = Math.max(320, Math.min(maxW, startW + dx));
+        const h = Math.max(400, Math.min(maxH, startH + dy));
+        panel.style.width = `${w}px`;
+        panel.style.height = `${h}px`;
+        if (moved) {
+          const nextTop = Math.max(0, startTop - (h - startH));
+          const nextLeft = Math.max(0, startLeft - (w - startW));
+          applyPanelPosition(panel, nextTop, nextLeft);
+        }
+      };
+      const cleanup = () => {
+        document.removeEventListener("mousemove", onMove);
+        document.removeEventListener("mouseup", onUp);
+        if (activeDragCleanupRef.current === cleanup) {
+          activeDragCleanupRef.current = null;
+        }
+      };
+      const onUp = () => {
+        cleanup();
+        try {
+          localStorage.setItem(
+            "gds-assistant-panel-size",
+            JSON.stringify({
+              width: panel.offsetWidth,
+              height: panel.offsetHeight,
+            }),
+          );
+          if (moved) {
+            const r = panel.getBoundingClientRect();
+            localStorage.setItem(
+              "gds-assistant-panel-position",
+              JSON.stringify({ top: r.top, left: r.left }),
+            );
+          }
+        } catch {
+          // Private browsing etc. — non-fatal.
+        }
+      };
+      activeDragCleanupRef.current?.();
+      activeDragCleanupRef.current = cleanup;
+      document.addEventListener("mousemove", onMove);
+      document.addEventListener("mouseup", onUp);
+    },
+    [isMoved],
+  );
 
   return (
-    <AssistantModalPrimitive.Root
-      defaultOpen={initialOpen}
-      onOpenChange={handleOpenChange}
-    >
-      <AssistantModalPrimitive.Trigger
-        ref={triggerRef}
-        className="gds-assistant gds-assistant__trigger"
-      >
+    <AssistantModalPrimitive.Root open={open} onOpenChange={onOpenChange}>
+      <AssistantModalPrimitive.Trigger className="gds-assistant gds-assistant__trigger">
         <span className="gds-assistant__trigger-icon">✦</span>
       </AssistantModalPrimitive.Trigger>
 
@@ -335,7 +336,7 @@ export function AssistantModal({
             pendingApprovals={pendingApprovals}
             onHeaderMouseDown={onHeaderMouseDown}
             resetPanelPosition={resetPanelPosition}
-            onClose={() => triggerRef.current?.click()}
+            onClose={() => onOpenChange(false)}
           />
         </UndoContext.Provider>
       </AssistantModalPrimitive.Content>

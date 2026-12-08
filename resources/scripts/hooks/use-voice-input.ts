@@ -1,4 +1,4 @@
-import { useState, useRef, useCallback } from "@wordpress/element";
+import { useState, useRef, useCallback, useEffect } from "@wordpress/element";
 
 // ── Web Speech API surface ──────────────────────────────────
 // lib.dom.d.ts ships SpeechRecognition / webkitSpeechRecognition on Window
@@ -73,6 +73,10 @@ export function useVoiceInput({
   const supported = !!SpeechRecognition;
   const [listening, setListening] = useState(false);
   const recRef = useRef<SpeechRecognitionInstance | null>(null);
+  const onResultRef = useRef(onResult);
+  useEffect(() => {
+    onResultRef.current = onResult;
+  }, [onResult]);
 
   const stop = useCallback(() => {
     try {
@@ -80,6 +84,24 @@ export function useVoiceInput({
     } catch {
       // already stopped
     }
+  }, []);
+
+  // Stop any active recognition session when the component unmounts so the
+  // browser microphone indicator doesn't stay active in the background.
+  useEffect(() => {
+    return () => {
+      const rec = recRef.current;
+      if (rec) {
+        rec.onresult = null;
+        rec.onend = null;
+        try {
+          rec.stop();
+        } catch {
+          // already stopped
+        }
+        recRef.current = null;
+      }
+    };
   }, []);
 
   const start = useCallback(() => {
@@ -105,7 +127,7 @@ export function useVoiceInput({
           interim += seg;
         }
       }
-      onResult?.((finalText + interim).trim(), interim === "");
+      onResultRef.current?.((finalText + interim).trim(), interim === "");
     };
     // onend always fires (after a normal stop or an error), so reset there.
     rec.onend = () => {
@@ -121,7 +143,7 @@ export function useVoiceInput({
       recRef.current = null;
       setListening(false);
     }
-  }, [SpeechRecognition, lang, onResult]);
+  }, [SpeechRecognition, lang]);
 
   const toggle = useCallback(() => {
     if (recRef.current) {

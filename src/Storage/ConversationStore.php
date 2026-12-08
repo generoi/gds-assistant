@@ -6,6 +6,11 @@ use GeneroWP\Assistant\Storage\Records\ConversationRecord;
 
 class ConversationStore
 {
+    /** Bump when the schema changes so existing installs migrate via dbDelta. */
+    private const DB_VERSION = 2;
+
+    private const DB_VERSION_OPTION = 'gds_assistant_conv_db_version';
+
     public static function tableName(): string
     {
         global $wpdb;
@@ -35,11 +40,25 @@ class ConversationStore
             updated_at datetime NOT NULL,
             PRIMARY KEY  (id),
             UNIQUE KEY uuid (uuid),
-            KEY idx_user_updated (user_id, updated_at)
+            KEY idx_user_updated (user_id, updated_at),
+            KEY idx_user_archived_updated (user_id, archived, updated_at),
+            KEY idx_updated_at (updated_at)
         ) $charset;";
 
         require_once ABSPATH.'wp-admin/includes/upgrade.php';
         dbDelta($sql);
+
+        update_option(self::DB_VERSION_OPTION, self::DB_VERSION);
+    }
+
+    /**
+     * Run pending schema migrations on existing installs (cheap version gate).
+     */
+    public static function maybeUpgrade(): void
+    {
+        if ((int) get_option(self::DB_VERSION_OPTION, 0) < self::DB_VERSION) {
+            self::createTables();
+        }
     }
 
     public function create(int $userId, string $model = ''): string
@@ -86,7 +105,12 @@ class ConversationStore
 
         $update = [];
         if (isset($data['messages'])) {
-            $update['messages'] = json_encode($data['messages']);
+            $encoded = json_encode($data['messages'], JSON_INVALID_UTF8_SUBSTITUTE);
+            if ($encoded === false) {
+                error_log('[gds-assistant] Failed to JSON-encode messages for conversation '.$uuid.': '.json_last_error_msg());
+            } else {
+                $update['messages'] = $encoded;
+            }
         }
         if (isset($data['title'])) {
             $update['title'] = $data['title'];

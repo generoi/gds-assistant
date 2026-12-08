@@ -28,6 +28,59 @@ final class McpServerConfig
                 "MCP server name must be lowercase alphanumeric + underscores: {$name}",
             );
         }
+        if (! self::isValidEndpointUrl($url, checkRemoteReachability: false)) {
+            throw new \InvalidArgumentException(
+                "MCP server URL must be a valid https:// URL (or http:// on localhost): {$url}",
+            );
+        }
+    }
+
+    /**
+     * Validate an MCP or OAuth endpoint URL.
+     *
+     * Requires https://, except http:// is permitted for local development hosts
+     * (localhost, 127.0.0.1, ::1). When $checkRemoteReachability is true, also
+     * enforces wp_http_validate_url() for non-localhost URLs to block private/
+     * internal IPs and SSRF targets.
+     */
+    public static function isValidEndpointUrl(string $url, bool $checkRemoteReachability = true): bool
+    {
+        $url = trim($url);
+        if ($url === '' || ! filter_var($url, FILTER_VALIDATE_URL)) {
+            return false;
+        }
+
+        $parsed = function_exists('wp_parse_url') ? wp_parse_url($url) : parse_url($url);
+        if (! is_array($parsed) || empty($parsed['scheme']) || empty($parsed['host'])) {
+            return false;
+        }
+
+        $scheme = strtolower((string) $parsed['scheme']);
+        $host = strtolower(trim((string) $parsed['host'], '[]'));
+        $isLocalhost = in_array($host, ['localhost', '127.0.0.1', '::1'], true);
+
+        if ($scheme === 'http') {
+            if (! $isLocalhost) {
+                return false;
+            }
+        } elseif ($scheme !== 'https') {
+            return false;
+        }
+
+        if (! $isLocalhost) {
+            // Reject literal private/reserved IP addresses even when DNS checks are skipped.
+            if (filter_var($host, FILTER_VALIDATE_IP) !== false) {
+                if (filter_var($host, FILTER_VALIDATE_IP, FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE) === false) {
+                    return false;
+                }
+            }
+
+            if ($checkRemoteReachability && function_exists('wp_http_validate_url') && ! wp_http_validate_url($url)) {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     public function displayLabel(): string

@@ -60,18 +60,43 @@ class TokenBudget
     }
 
     /**
-     * Add tokens to today's running total for a user.
+     * Add tokens to today's running total for a user using an atomic SQL
+     * increment so concurrent requests cannot lose token counts.
      */
     public static function record(int $userId, int $tokens): void
     {
-        if ($tokens <= 0 || self::budget() <= 0) {
+        if ($userId <= 0 || $tokens <= 0 || self::budget() <= 0) {
             return;
         }
 
+        global $wpdb;
         $key = self::key();
-        self::cleanupStale($userId, $key);
         $used = (int) get_user_meta($userId, $key, true);
-        update_user_meta($userId, $key, $used + $tokens);
+
+        // Only prune prior-day rows on the user's first turn of the UTC day.
+        if ($used === 0) {
+            self::cleanupStale($userId, $key);
+            if (add_user_meta($userId, $key, $tokens, true)) {
+                return;
+            }
+        }
+
+        // Atomic increment avoids read-modify-write races across concurrent tabs.
+        $updated = $wpdb->query($wpdb->prepare(
+            "UPDATE {$wpdb->usermeta}
+             SET meta_value = CAST(meta_value AS UNSIGNED) + %d
+             WHERE user_id = %d
+             AND meta_key = %s",
+            $tokens,
+            $userId,
+            $key,
+        ));
+
+        if (! $updated) {
+            update_user_meta($userId, $key, $used + $tokens);
+        } else {
+            wp_cache_delete($userId, 'user_meta');
+        }
     }
 
     public static function usedToday(int $userId): int

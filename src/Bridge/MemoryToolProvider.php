@@ -137,11 +137,15 @@ class MemoryToolProvider implements ToolProviderInterface
      */
     private function forgetMemory(array $input): array|\WP_Error
     {
-        $id = $input['id'] ?? 0;
+        $id = (int) ($input['id'] ?? 0);
         $post = get_post($id);
 
         if (! $post || $post->post_type !== 'assistant_memory') {
             return new \WP_Error('not_found', 'Memory entry not found');
+        }
+
+        if (! current_user_can('delete_post', $id)) {
+            return new \WP_Error('forbidden', 'You do not have permission to delete this memory entry.');
         }
 
         wp_delete_post($id, true);

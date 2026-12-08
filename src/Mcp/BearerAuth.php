@@ -34,7 +34,10 @@ class BearerAuth implements AuthStrategyInterface
     private function resolveToken(): ?string
     {
         if (! empty($this->config['token'])) {
-            return (string) $this->config['token'];
+            $raw = (string) $this->config['token'];
+            $decrypted = Encrypt::decrypt($raw);
+
+            return $decrypted ?? $raw;
         }
 
         if (! empty($this->config['env'])) {

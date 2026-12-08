@@ -278,6 +278,9 @@ class ImageGenerationToolProvider implements ToolProviderInterface
         if ($attachmentId <= 0) {
             return [new \WP_Error('bad_attachment', 'reference_attachment_id must be a positive integer'), null, null];
         }
+        if (! current_user_can('read_post', $attachmentId)) {
+            return [new \WP_Error('forbidden', 'You do not have permission to access this attachment'), null, null];
+        }
         $path = get_attached_file($attachmentId);
         if (! $path || ! file_exists($path)) {
             return [new \WP_Error('attachment_missing', "Attachment {$attachmentId} has no file on disk"), null, null];
@@ -309,8 +312,9 @@ class ImageGenerationToolProvider implements ToolProviderInterface
         if ($url === '' || ! wp_http_validate_url($url)) {
             return [new \WP_Error('bad_url', 'reference_image_url is not a valid URL'), null, null];
         }
-        $response = wp_remote_get($url, [
+        $response = wp_safe_remote_get($url, [
             'timeout' => 30,
+            'redirection' => 3,
             // Cap roughly at 20 MB by reading the full body but bailing if
             // it exceeds — gpt-image-1's per-file limit is 25 MB.
             'limit_response_size' => 20 * 1024 * 1024,
@@ -432,6 +436,30 @@ class ImageGenerationToolProvider implements ToolProviderInterface
         }
         $key = $this->dailyKey();
         $current = (int) get_user_meta($userId, $key, true);
+        if ($current === 0) {
+            $this->cleanupStaleImageCounters($userId, $key);
+        }
         update_user_meta($userId, $key, $current + 1);
+    }
+
+    /**
+     * Prune prior-day `gds_assistant_images_*` usermeta rows on the first
+     * image generation of the day so usermeta doesn't grow unboundedly.
+     */
+    private function cleanupStaleImageCounters(int $userId, string $todayKey): void
+    {
+        global $wpdb;
+        if (! isset($wpdb)) {
+            return;
+        }
+        $wpdb->query($wpdb->prepare(
+            "DELETE FROM {$wpdb->usermeta}
+             WHERE user_id = %d
+             AND meta_key LIKE %s
+             AND meta_key != %s",
+            $userId,
+            $wpdb->esc_like('gds_assistant_images_').'%',
+            $todayKey,
+        ));
     }
 }

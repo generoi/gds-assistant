@@ -294,7 +294,7 @@ final class AuditCommand
         $decoded = array_map(static fn ($r) => $r->toArray(), $rows);
 
         if ($format === 'yaml') {
-            WP_CLI::log(WP_CLI\Utils\format_items('yaml', $decoded, array_keys($decoded[0])));
+            WP_CLI\Utils\format_items('yaml', $decoded, array_keys($decoded[0]));
 
             return;
         }

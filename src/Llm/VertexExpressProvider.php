@@ -18,6 +18,6 @@ class VertexExpressProvider extends GeminiProvider
 
     protected function apiUrl(): string
     {
-        return self::API_BASE."/{$this->model}:streamGenerateContent?alt=sse&key={$this->apiKey}";
+        return self::API_BASE."/{$this->model}:streamGenerateContent?alt=sse";
     }
 }

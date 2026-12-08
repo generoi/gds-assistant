@@ -21,9 +21,15 @@ final class CompressionResult
     /**
      * @param  array<int, array<string, mixed>>  $messages  The compressed message list (same shape as the input).
      * @param  string  $summary  Rolling summary; either unchanged or with a fresh LLM-generated section appended.
+     * @param  int  $tokensBefore  Estimated token count before compression.
+     * @param  int  $tokensAfter  Estimated token count after compression.
+     * @param  int  $summarizedCutoff  Message index in the original transcript covered by Level-3 summary (0 if none).
      */
     public function __construct(
         public readonly array $messages,
         public readonly string $summary,
+        public readonly int $tokensBefore = 0,
+        public readonly int $tokensAfter = 0,
+        public readonly int $summarizedCutoff = 0,
     ) {}
 }

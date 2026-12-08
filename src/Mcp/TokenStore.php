@@ -107,6 +107,15 @@ class TokenStore
         delete_user_meta($userId, self::USER_META_PREFIX.$serverName);
     }
 
+    /**
+     * Purge stored tokens for a server across ALL users (used on server deletion
+     * so recreated servers with the same name can't inherit stale credentials).
+     */
+    public static function deleteAllUserTokens(string $serverName): void
+    {
+        delete_metadata('user', 0, self::USER_META_PREFIX.$serverName, '', true);
+    }
+
     public static function userHasToken(string $serverName, int $userId): bool
     {
         $data = self::getUserTokens($serverName, $userId);

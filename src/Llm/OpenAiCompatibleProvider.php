@@ -35,7 +35,9 @@ class OpenAiCompatibleProvider implements LlmProviderInterface
         }
 
         foreach ($messages as $msg) {
-            $oaiMessages[] = self::convertMessage($msg);
+            foreach (self::convertMessageToList($msg) as $converted) {
+                $oaiMessages[] = $converted;
+            }
         }
 
         // OpenAI's reasoning models (o1/o3/o4/gpt-5) require
@@ -90,9 +92,9 @@ class OpenAiCompatibleProvider implements LlmProviderInterface
                     $onEvent,
                 );
             },
-            // OpenAI uses `data: [DONE]` as the stream terminator — skip it
-            // before the default `data: {…}` parse.
-            fn (string $line) => $line === 'data: [DONE]',
+            // OpenAI uses `data: [DONE]` (or `data:[DONE]`) as the stream
+            // terminator — skip it before the default JSON parse.
+            fn (string $line) => $line === 'data: [DONE]' || $line === 'data:[DONE]',
         );
         $httpCode = $stream['httpCode'];
         $curlError = $stream['curlError'];
@@ -100,24 +102,29 @@ class OpenAiCompatibleProvider implements LlmProviderInterface
 
         // Flush any remaining tool call arguments that weren't finalized
         if (! empty($toolCallBuffers)) {
-            error_log('[gds-assistant] OpenAI: flushing '.count($toolCallBuffers).' unflushed tool call buffers');
+            if (defined('WP_DEBUG') && WP_DEBUG) {
+                error_log('[gds-assistant] OpenAI: flushing '.count($toolCallBuffers).' unflushed tool call buffers');
+            }
             foreach ($toolCallBuffers as $tcIdx => $tc) {
-                error_log("[gds-assistant] OpenAI: buffer[$tcIdx] id={$tc['id']} name={$tc['name']} args_len=".strlen($tc['arguments']));
-                $parsed = json_decode($tc['arguments'], true);
+                if (defined('WP_DEBUG') && WP_DEBUG) {
+                    error_log("[gds-assistant] OpenAI: buffer[$tcIdx] id={$tc['id']} name={$tc['name']} args_len=".strlen($tc['arguments']));
+                }
                 foreach ($contentBlocks as &$block) {
                     if (($block['type'] ?? '') === 'tool_use' && ($block['id'] ?? '') === $tc['id']) {
-                        $block['input'] = $parsed ?: new \stdClass;
+                        self::applyToolArguments($block, $tc['arguments']);
                         break;
                     }
                 }
             }
         }
 
-        // Debug: log final contentBlocks for tool calls
-        foreach ($contentBlocks as $i => $block) {
-            if (($block['type'] ?? '') === 'tool_use') {
-                $inputJson = json_encode($block['input'] ?? null);
-                error_log("[gds-assistant] OpenAI: final block[$i] tool_use name={$block['name']} input_len=".strlen($inputJson).' input_preview='.substr($inputJson, 0, 200));
+        // Debug: log final contentBlocks metadata (never raw args) only under WP_DEBUG
+        if (defined('WP_DEBUG') && WP_DEBUG) {
+            foreach ($contentBlocks as $i => $block) {
+                if (($block['type'] ?? '') === 'tool_use') {
+                    $inputJson = (string) json_encode($block['input'] ?? null);
+                    error_log("[gds-assistant] OpenAI: final block[$i] tool_use name={$block['name']} input_len=".strlen($inputJson));
+                }
             }
         }
 
@@ -196,29 +203,28 @@ class OpenAiCompatibleProvider implements LlmProviderInterface
         }
 
         // Finish: parse tool call arguments.
-        if ($finishReason) {
+        if ($finishReason && defined('WP_DEBUG') && WP_DEBUG) {
             $bufferSummary = [];
             foreach ($toolCallBuffers as $idx => $buf) {
-                $bufferSummary[] = "[$idx] id={$buf['id']} name={$buf['name']} args_len=".strlen($buf['arguments']).' args='.substr($buf['arguments'], 0, 300);
+                $bufferSummary[] = "[$idx] id={$buf['id']} name={$buf['name']} args_len=".strlen($buf['arguments']);
             }
             error_log("[gds-assistant] OpenAI: finish_reason={$finishReason} buffers=".count($toolCallBuffers).' '.implode('; ', $bufferSummary));
         }
         if ($finishReason === 'tool_calls' || ($finishReason === 'stop' && ! empty($toolCallBuffers))) {
             foreach ($toolCallBuffers as $tcIndex => $tc) {
-                $parsed = json_decode($tc['arguments'], true);
                 // Find the matching content block and update input
                 foreach ($contentBlocks as &$block) {
                     if (($block['type'] ?? '') === 'tool_use' && ($block['id'] ?? '') === $tc['id']) {
-                        $block['input'] = $parsed ?: new \stdClass;
+                        self::applyToolArguments($block, $tc['arguments']);
                         break;
                     }
                 }
             }
             $toolCallBuffers = [];
+        }
 
-            if ($finishReason === 'stop') {
-                $onEvent('message_stop', ['stop_reason' => 'end_turn']);
-            }
+        if ($finishReason === 'stop' || $finishReason === 'length') {
+            $onEvent('message_stop', ['stop_reason' => $finishReason === 'length' ? 'max_tokens' : 'end_turn']);
         }
 
         if ($usage) {
@@ -290,6 +296,63 @@ class OpenAiCompatibleProvider implements LlmProviderInterface
         }
 
         return $schema;
+    }
+
+    /**
+     * Parse accumulated JSON arguments for a tool call, flagging malformed/truncated
+     * JSON so MessageLoop returns an error instead of executing with empty `{}`.
+     *
+     * @param  array<string, mixed>  $block
+     */
+    private static function applyToolArguments(array &$block, string $rawArgs): void
+    {
+        if ($rawArgs === '') {
+            $block['input'] = new \stdClass;
+
+            return;
+        }
+
+        $parsed = json_decode($rawArgs, true);
+        if (json_last_error() !== JSON_ERROR_NONE || ! is_array($parsed)) {
+            $block['input'] = new \stdClass;
+            $block['_malformed_json'] = 'Tool call JSON was malformed or truncated.';
+
+            return;
+        }
+
+        $block['input'] = $parsed ?: new \stdClass;
+    }
+
+    /**
+     * Convert a message into one or more OpenAI messages.
+     * Emits one `role: 'tool'` message per `tool_result` block so parallel
+     * tool calls work cleanly on OpenAI/Mistral/Groq/xAI/DeepSeek.
+     *
+     * @param  array<string, mixed>  $msg
+     * @return list<array<string, mixed>>
+     */
+    private static function convertMessageToList(array $msg): array
+    {
+        $content = $msg['content'] ?? '';
+        if (is_array($content)) {
+            $toolMessages = [];
+            foreach ($content as $block) {
+                if (is_array($block) && ($block['type'] ?? '') === 'tool_result') {
+                    $toolMessages[] = [
+                        'role' => 'tool',
+                        'tool_call_id' => $block['tool_use_id'] ?? '',
+                        'content' => is_string($block['content'] ?? null)
+                            ? $block['content']
+                            : (string) json_encode($block['content'] ?? ''),
+                    ];
+                }
+            }
+            if ($toolMessages !== []) {
+                return $toolMessages;
+            }
+        }
+
+        return [self::convertMessage($msg)];
     }
 
     /**

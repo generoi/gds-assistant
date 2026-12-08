@@ -27,17 +27,18 @@ class Encrypt
     {
         $key = self::deriveKey();
         if ($key === null) {
-            // Fall back to plaintext with a marker so decrypt() recognizes it.
-            // Happens only on misconfigured WP installs without salts + without
-            // OpenSSL — rare, but better than a fatal.
-            return 'plain:'.base64_encode($plaintext);
+            error_log('[gds-assistant] MCP credential encryption failed: OpenSSL, hash_hkdf, or WordPress auth salts are unavailable.');
+
+            throw new \RuntimeException('Unable to encrypt MCP credentials: OpenSSL or WordPress auth salts are unavailable.');
         }
 
         $iv = random_bytes(12);
         $tag = '';
         $ciphertext = openssl_encrypt($plaintext, self::CIPHER, $key, OPENSSL_RAW_DATA, $iv, $tag);
         if ($ciphertext === false) {
-            return 'plain:'.base64_encode($plaintext);
+            error_log('[gds-assistant] MCP credential encryption failed: openssl_encrypt returned false.');
+
+            throw new \RuntimeException('Unable to encrypt MCP credentials.');
         }
 
         return self::VERSION.':'.base64_encode($iv.$tag.$ciphertext);

@@ -126,6 +126,7 @@ class MemoryToolProviderTest extends TestCase
 
     public function test_forget_memory(): void
     {
+        wp_set_current_user($this->createAdminUser());
         $postId = wp_insert_post([
             'post_type' => 'assistant_memory',
             'post_title' => 'To Delete',
@@ -138,6 +139,25 @@ class MemoryToolProviderTest extends TestCase
         $this->assertIsArray($result);
         $this->assertTrue($result['deleted']);
         $this->assertNull(get_post($postId));
+    }
+
+    public function test_forget_memory_requires_delete_post_capability(): void
+    {
+        $postId = wp_insert_post([
+            'post_type' => 'assistant_memory',
+            'post_title' => 'Protected Memory',
+            'post_content' => 'Cannot be deleted by non-admin',
+            'post_status' => 'publish',
+        ]);
+
+        // Current user from setUp() is Editor (lacks manage_options).
+        $result = $this->provider->executeTool('assistant__memory-forget', ['id' => $postId]);
+
+        $this->assertWPError($result);
+        $this->assertSame('forbidden', $result->get_error_code());
+        $this->assertNotNull(get_post($postId));
+
+        wp_delete_post($postId, true);
     }
 
     public function test_forget_nonexistent_memory(): void

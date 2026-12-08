@@ -148,6 +148,8 @@ export function MicButton(): JSX.Element | null {
   const intendsRef = useRef(false);
   const listeningRef = useRef(false);
   const readAloudRef = useRef(readAloud);
+  const prevRunningRef = useRef(false);
+  const restartTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const threadRuntime = useThreadRuntime();
   useEffect(() => {
     listeningRef.current = listening;
@@ -155,6 +157,20 @@ export function MicButton(): JSX.Element | null {
   useEffect(() => {
     readAloudRef.current = readAloud;
   }, [readAloud]);
+
+  // Clear any pending timers on unmount.
+  useEffect(() => {
+    return () => {
+      if (silenceTimerRef.current) {
+        clearTimeout(silenceTimerRef.current);
+        silenceTimerRef.current = null;
+      }
+      if (restartTimerRef.current) {
+        clearTimeout(restartTimerRef.current);
+        restartTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const tryRestart = useCallback(() => {
     if (!intendsRef.current) {
@@ -171,6 +187,16 @@ export function MicButton(): JSX.Element | null {
     start();
   }, [start, composer]);
 
+  const scheduleRestart = useCallback(() => {
+    if (restartTimerRef.current) {
+      clearTimeout(restartTimerRef.current);
+    }
+    restartTimerRef.current = setTimeout(() => {
+      restartTimerRef.current = null;
+      tryRestart();
+    }, 80);
+  }, [tryRestart]);
+
   // TTS start → drop the mic; TTS end → bring it back if the user still wants it.
   useEffect(() => {
     if (!supported) {
@@ -183,7 +209,7 @@ export function MicButton(): JSX.Element | null {
     };
     const onTtsEnd = (): void => {
       // Small delay so the cancel-drained queue settles before we re-listen.
-      setTimeout(tryRestart, 80);
+      scheduleRestart();
     };
     window.addEventListener(TTS_EVENTS.start, onTtsStart);
     window.addEventListener(TTS_EVENTS.end, onTtsEnd);
@@ -191,7 +217,7 @@ export function MicButton(): JSX.Element | null {
       window.removeEventListener(TTS_EVENTS.start, onTtsStart);
       window.removeEventListener(TTS_EVENTS.end, onTtsEnd);
     };
-  }, [supported, stop, tryRestart]);
+  }, [supported, stop, scheduleRestart]);
 
   // Mute the mic for the assistant's turn (so a user mid-sentence doesn't get
   // recorded talking over the run), and resume on turn-end when read-aloud is
@@ -200,18 +226,18 @@ export function MicButton(): JSX.Element | null {
     if (!supported) {
       return undefined;
     }
-    let prevRunning = false;
     return threadRuntime.subscribe(() => {
       const running = !!threadRuntime.getState?.()?.isRunning;
+      const prevRunning = prevRunningRef.current;
       if (running && !prevRunning && listeningRef.current) {
         stop();
       }
       if (!running && prevRunning && !readAloudRef.current) {
-        setTimeout(tryRestart, 80);
+        scheduleRestart();
       }
-      prevRunning = running;
+      prevRunningRef.current = running;
     });
-  }, [supported, stop, tryRestart, threadRuntime]);
+  }, [supported, stop, scheduleRestart, threadRuntime]);
 
   if (!supported) {
     return null;
