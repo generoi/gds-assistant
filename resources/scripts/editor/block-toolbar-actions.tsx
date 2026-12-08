@@ -26,6 +26,7 @@ import {
 interface BlockEditProps {
   name: string;
   clientId: string;
+  isSelected?: boolean;
   attributes?: {
     alt?: string;
     id?: number;
@@ -66,6 +67,12 @@ const AiIcon = (
 const withAssistantBlockToolbar = createHigherOrderComponent(
   (BlockEdit: React.ComponentType<BlockEditProps>) =>
     (props: BlockEditProps) => {
+      // Short-circuit unselected blocks so we don't allocate toolbar controls
+      // or mount BlockControls portals for every block in a large document.
+      if (!props.isSelected) {
+        return <BlockEdit {...props} />;
+      }
+
       // Image blocks get their own AI-image dropdown — generate / replace via
       // the server-side image generation tool and apply through the existing
       // editor tools.

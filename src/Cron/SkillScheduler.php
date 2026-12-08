@@ -2,6 +2,7 @@
 
 namespace GeneroWP\Assistant\Cron;
 
+use GeneroWP\Assistant\Api\TokenBudget;
 use GeneroWP\Assistant\Bridge\ToolRegistry;
 use GeneroWP\Assistant\Llm\MessageLoop;
 use GeneroWP\Assistant\Llm\ProviderRegistry;
@@ -15,12 +16,19 @@ use GeneroWP\Assistant\Storage\ConversationStore;
  */
 class SkillScheduler
 {
+    public const SCHEDULE_HASH_META = '_assistant_schedule_hash';
+
     /** Map schedule names to seconds */
     private const INTERVALS = [
         'hourly' => HOUR_IN_SECONDS,
         'daily' => DAY_IN_SECONDS,
         'weekly' => WEEK_IN_SECONDS,
     ];
+
+    public static function computeContentHash(string $content): string
+    {
+        return hash('sha256', $content);
+    }
 
     public static function run(): void
     {
@@ -79,6 +87,25 @@ class SkillScheduler
         $authorId = (int) $skill->post_author;
         if (! $authorId || ! user_can($authorId, 'manage_options')) {
             error_log("[gds-assistant] Skipping scheduled skill '{$skill->post_title}': author #{$authorId} is not an administrator (scheduling requires manage_options).");
+            update_post_meta($skill->ID, '_assistant_last_run', time());
+
+            return;
+        }
+
+        // Verify the admin-signed content hash so a non-admin cannot edit a
+        // scheduled Admin skill's post_content via WP REST and escalate privileges.
+        $expectedHash = (string) get_post_meta($skill->ID, self::SCHEDULE_HASH_META, true);
+        if ($expectedHash === '' || ! hash_equals($expectedHash, self::computeContentHash($skill->post_content))) {
+            error_log("[gds-assistant] Skipping scheduled skill '{$skill->post_title}' (#{$skill->ID}): content hash missing or mismatched — re-save as an administrator to re-authorize.");
+            update_post_meta($skill->ID, '_assistant_last_run', time());
+
+            return;
+        }
+
+        // Enforce daily token budget before running unattended scheduled skills.
+        $budgetCheck = TokenBudget::check($authorId);
+        if (is_wp_error($budgetCheck)) {
+            error_log("[gds-assistant] Skipping scheduled skill '{$skill->post_title}': ".$budgetCheck->get_error_message());
             update_post_meta($skill->ID, '_assistant_last_run', time());
 
             return;
@@ -147,6 +174,7 @@ class SkillScheduler
                 ],
             ]);
         } finally {
+            TokenBudget::record($authorId, $loop->getInputTokens() + $loop->getOutputTokens());
             wp_set_current_user($previousUser);
         }
 

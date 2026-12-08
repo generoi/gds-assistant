@@ -20,6 +20,8 @@ class McpClient
 
     private ?string $sessionId = null;
 
+    private bool $initialized = false;
+
     private int $requestId = 0;
 
     public function __construct(
@@ -27,29 +29,43 @@ class McpClient
         private readonly AuthStrategyInterface $auth,
     ) {}
 
-    /** @return array<int, array{name: string, description?: string, inputSchema?: array<string, mixed>}>|\WP_Error */
-    public function listTools(): array|\WP_Error
+    /** @return array<int, array{name: string, description?: string, inputSchema?: array<string, mixed>, annotations?: array<string, mixed>}>|\WP_Error */
+    public function listTools(int $timeout = 8): array|\WP_Error
     {
-        $init = $this->initialize();
+        $init = $this->initialize($timeout);
         if (is_wp_error($init)) {
             return $init;
         }
 
-        $result = $this->request('tools/list', (object) []);
-        if (is_wp_error($result)) {
-            return $result;
+        $tools = [];
+        $cursor = null;
+        for ($page = 0; $page < 20; $page++) {
+            $params = $cursor !== null ? ['cursor' => $cursor] : (object) [];
+            $result = $this->request('tools/list', $params, $timeout);
+            if (is_wp_error($result)) {
+                return $result;
+            }
+            $pageTools = $result['tools'] ?? [];
+            if (is_array($pageTools)) {
+                array_push($tools, ...$pageTools);
+            }
+            $nextCursor = $result['nextCursor'] ?? null;
+            if (! is_string($nextCursor) || $nextCursor === '') {
+                break;
+            }
+            $cursor = $nextCursor;
         }
 
-        return $result['tools'] ?? [];
+        return $tools;
     }
 
     /**
      * @param  array<string, mixed>  $arguments
      * @return mixed|\WP_Error Tool result content (already unwrapped)
      */
-    public function callTool(string $name, array $arguments): mixed
+    public function callTool(string $name, array $arguments, int $timeout = 30): mixed
     {
-        $init = $this->initialize();
+        $init = $this->initialize($timeout);
         if (is_wp_error($init)) {
             return $init;
         }
@@ -57,7 +73,7 @@ class McpClient
         $result = $this->request('tools/call', [
             'name' => $name,
             'arguments' => empty($arguments) ? (object) [] : $arguments,
-        ]);
+        ], $timeout);
         if (is_wp_error($result)) {
             return $result;
         }
@@ -81,8 +97,12 @@ class McpClient
 
     /* ------------------------------ Internals ------------------------------ */
 
-    private function initialize(): bool|\WP_Error
+    private function initialize(int $timeout = 30): bool|\WP_Error
     {
+        if ($this->initialized) {
+            return true;
+        }
+
         if (! $this->auth->isAuthenticated()) {
             return new \WP_Error(
                 'mcp_not_authenticated',
@@ -97,31 +117,33 @@ class McpClient
                 'name' => 'gds-assistant',
                 'version' => '1.0',
             ],
-        ]);
+        ], $timeout);
         if (is_wp_error($result)) {
             return $result;
         }
 
         // Spec requires the client to send `notifications/initialized` after
         // the handshake. It's a notification (no id, no response expected).
-        $this->notify('notifications/initialized');
+        $this->notify('notifications/initialized', null, $timeout);
+        $this->initialized = true;
 
         return true;
     }
 
     /** @return array<string, mixed>|\WP_Error */
-    private function request(string $method, mixed $params): array|\WP_Error
+    private function request(string $method, mixed $params, int $timeout = 30): array|\WP_Error
     {
+        $requestId = ++$this->requestId;
         $payload = [
             'jsonrpc' => '2.0',
-            'id' => ++$this->requestId,
+            'id' => $requestId,
             'method' => $method,
         ];
         if ($params !== null) {
             $payload['params'] = $params;
         }
 
-        $response = $this->post($payload);
+        $response = $this->post($payload, $timeout);
         if (is_wp_error($response)) {
             return $response;
         }
@@ -129,11 +151,18 @@ class McpClient
         // Retry once on 401 if the auth strategy can recover (e.g. OAuth refresh).
         $code = wp_remote_retrieve_response_code($response);
         if ($code === 401 && $this->auth->handleUnauthorized()) {
-            $response = $this->post($payload);
+            $response = $this->post($payload, $timeout);
             if (is_wp_error($response)) {
                 return $response;
             }
             $code = wp_remote_retrieve_response_code($response);
+        }
+
+        // If a pooled session expired (404 per Streamable HTTP spec), drop the
+        // session state so the next call re-initializes cleanly.
+        if ($code === 404 && $this->sessionId !== null) {
+            $this->sessionId = null;
+            $this->initialized = false;
         }
 
         if ($code >= 400) {
@@ -144,12 +173,12 @@ class McpClient
         }
 
         // Capture session id if the server issued one during initialize.
-        $sessionId = wp_remote_retrieve_header($response, 'mcp-session-id');
-        if ($sessionId) {
+        $sessionId = self::scalarHeader($response, 'mcp-session-id');
+        if ($sessionId !== '') {
             $this->sessionId = $sessionId;
         }
 
-        $message = $this->parseJsonRpcResponse($response);
+        $message = $this->parseJsonRpcResponse($response, $requestId);
         if (is_wp_error($message)) {
             return $message;
         }
@@ -165,22 +194,26 @@ class McpClient
         return $message['result'] ?? [];
     }
 
-    private function notify(string $method, mixed $params = null): void
+    private function notify(string $method, mixed $params = null, int $timeout = 30): void
     {
         $payload = ['jsonrpc' => '2.0', 'method' => $method];
         if ($params !== null) {
             $payload['params'] = $params;
         }
         // Notifications get 202 Accepted with no body; we fire-and-forget.
-        $this->post($payload);
+        $this->post($payload, $timeout);
     }
 
     /**
      * @param  array<string, mixed>  $payload
      * @return array<string, mixed>|\WP_Error
      */
-    private function post(array $payload): array|\WP_Error
+    private function post(array $payload, int $timeout = 30): array|\WP_Error
     {
+        if (! McpServerConfig::isValidEndpointUrl($this->server->url)) {
+            return new \WP_Error('mcp_unsafe_url', "MCP server '{$this->server->name}' URL is invalid or unsafe.");
+        }
+
         $headers = array_merge([
             'Content-Type' => 'application/json',
             'Accept' => 'application/json, text/event-stream',
@@ -190,8 +223,8 @@ class McpClient
             $headers['Mcp-Session-Id'] = $this->sessionId;
         }
 
-        return wp_remote_post($this->server->url, [
-            'timeout' => 30,
+        return wp_safe_remote_post($this->server->url, [
+            'timeout' => $timeout,
             'headers' => $headers,
             'body' => wp_json_encode($payload),
         ]);
@@ -199,22 +232,21 @@ class McpClient
 
     /**
      * Parse a JSON-RPC response that may arrive as either a JSON object or
-     * an SSE stream. For SSE we return the first `message` event's data
-     * (tools/list + tools/call return a single response message; we don't
-     * yet support long-running streaming tool results).
+     * an SSE stream. For SSE we match the response carrying our JSON-RPC `id`
+     * so server-sent notifications don't hijack the result.
      *
      * @param  array<string, mixed>  $response
      * @return array<string, mixed>|\WP_Error
      */
-    private function parseJsonRpcResponse(array $response): array|\WP_Error
+    private function parseJsonRpcResponse(array $response, int $expectedId): array|\WP_Error
     {
         $body = wp_remote_retrieve_body($response);
-        $contentType = (string) wp_remote_retrieve_header($response, 'content-type');
+        $contentType = strtolower(self::scalarHeader($response, 'content-type'));
 
         if (str_starts_with($contentType, 'text/event-stream')) {
-            $data = self::firstSseMessage($body);
+            $data = self::findSseResponse($body, $expectedId);
             if ($data === null) {
-                return new \WP_Error('mcp_empty_stream', 'MCP SSE response contained no message events');
+                return new \WP_Error('mcp_empty_stream', 'MCP SSE response contained no matching response event');
             }
 
             return $data;
@@ -232,35 +264,77 @@ class McpClient
         return $decoded;
     }
 
-    /** @return array<string, mixed>|null */
-    private static function firstSseMessage(string $body): ?array
+    /**
+     * Unwrap a WP HTTP response header that may be returned as a string or
+     * an array when the server sends duplicate headers.
+     *
+     * @param  array<string, mixed>  $response
+     */
+    private static function scalarHeader(array $response, string $name): string
     {
-        $buffer = '';
-        foreach (preg_split("/\r?\n/", $body) as $line) {
+        $value = wp_remote_retrieve_header($response, $name);
+        if (is_array($value)) {
+            $value = end($value);
+        }
+
+        return is_string($value) ? trim($value) : '';
+    }
+
+    /** @return array<string, mixed>|null */
+    private static function findSseResponse(string $body, int $expectedId): ?array
+    {
+        /** @var list<string> $dataLines */
+        $dataLines = [];
+        /** @var array<string, mixed>|null $fallback */
+        $fallback = null;
+
+        /**
+         * @param  list<string>  $lines
+         * @return array<string, mixed>|null
+         */
+        $decodeEvent = static function (array $lines) use (&$fallback, $expectedId): ?array {
+            if ($lines === []) {
+                return null;
+            }
+            $decoded = json_decode(implode("\n", $lines), true);
+            if (! is_array($decoded)) {
+                return null;
+            }
+            if (array_key_exists('id', $decoded) && (string) $decoded['id'] === (string) $expectedId) {
+                return $decoded;
+            }
+            if ($fallback === null && (isset($decoded['result']) || isset($decoded['error'])) && ! isset($decoded['method'])) {
+                $fallback = $decoded;
+            }
+
+            return null;
+        };
+
+        foreach (preg_split("/\r?\n/", $body) ?: [] as $line) {
             if ($line === '') {
-                // Blank line terminates an event.
-                if ($buffer !== '') {
-                    $decoded = json_decode($buffer, true);
-                    if (is_array($decoded)) {
-                        return $decoded;
-                    }
-                    $buffer = '';
+                $matched = $decodeEvent($dataLines);
+                $dataLines = [];
+                if ($matched !== null) {
+                    return $matched;
                 }
 
                 continue;
             }
             if (str_starts_with($line, 'data:')) {
-                $buffer .= ltrim(substr($line, 5));
-            }
-        }
-        if ($buffer !== '') {
-            $decoded = json_decode($buffer, true);
-            if (is_array($decoded)) {
-                return $decoded;
+                $val = substr($line, 5);
+                if (str_starts_with($val, ' ')) {
+                    $val = substr($val, 1);
+                }
+                $dataLines[] = $val;
             }
         }
 
-        return null;
+        $matched = $decodeEvent($dataLines);
+        if ($matched !== null) {
+            return $matched;
+        }
+
+        return $fallback;
     }
 
     /** @param array<int, mixed> $content */

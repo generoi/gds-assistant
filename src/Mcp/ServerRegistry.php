@@ -88,12 +88,17 @@ class ServerRegistry
             }
             try {
                 $auth = is_array($entry['auth'] ?? null) ? $entry['auth'] : ['type' => 'none'];
-                // Admin-origin entries encrypt client_secret at rest. Decrypt
-                // it here so downstream code (OAuthAuth) sees plaintext.
-                if ($origin === 'admin' && ! empty($auth['client_secret']) && is_string($auth['client_secret'])) {
-                    $plain = Encrypt::decrypt($auth['client_secret']);
-                    if ($plain !== null) {
-                        $auth['client_secret'] = $plain;
+                // Admin-origin entries encrypt client_secret and bearer token at rest.
+                // Decrypt them here so downstream code sees plaintext (backwards-
+                // compatible with pre-encryption plaintext tokens).
+                if ($origin === 'admin') {
+                    foreach (['client_secret', 'token'] as $secretKey) {
+                        if (! empty($auth[$secretKey]) && is_string($auth[$secretKey])) {
+                            $plain = Encrypt::decrypt($auth[$secretKey]);
+                            if ($plain !== null) {
+                                $auth[$secretKey] = $plain;
+                            }
+                        }
                     }
                 }
                 $config = new McpServerConfig(
@@ -161,18 +166,23 @@ class ServerRegistry
 
         $authToStore = $config->auth;
 
-        // If the caller didn't supply a client_secret but we already have one
-        // stored (typical on edit — UI sends "" to mean "keep existing"),
-        // preserve the encrypted value rather than dropping it.
+        // If the caller didn't supply a client_secret or bearer token but we
+        // already have one stored (typical on edit — UI sends "" to mean "keep
+        // existing"), preserve the encrypted value rather than dropping it.
         $previousAuth = is_array($stored[$name]['auth'] ?? null) ? $stored[$name]['auth'] : [];
-        $incomingSecret = $authToStore['client_secret'] ?? null;
-        if (($incomingSecret === null || $incomingSecret === '') && ! empty($previousAuth['client_secret'])) {
-            $authToStore['client_secret'] = $previousAuth['client_secret'];
-        } elseif (is_string($incomingSecret) && $incomingSecret !== '') {
-            // Fresh secret from the form — encrypt before persisting.
-            $authToStore['client_secret'] = Encrypt::encrypt($incomingSecret);
-        } else {
-            unset($authToStore['client_secret']);
+        try {
+            foreach (['client_secret', 'token'] as $secretKey) {
+                $incoming = $authToStore[$secretKey] ?? null;
+                if (($incoming === null || $incoming === '') && ! empty($previousAuth[$secretKey])) {
+                    $authToStore[$secretKey] = $previousAuth[$secretKey];
+                } elseif (is_string($incoming) && $incoming !== '') {
+                    $authToStore[$secretKey] = Encrypt::encrypt($incoming);
+                } else {
+                    unset($authToStore[$secretKey]);
+                }
+            }
+        } catch (\RuntimeException $e) {
+            return new \WP_Error('encryption_failed', $e->getMessage());
         }
 
         $stored[$name] = [
@@ -203,7 +213,8 @@ class ServerRegistry
             update_option(self::OPTION, $stored, false);
         }
 
-        // Purge any tokens and server metadata associated with this server.
+        // Purge all users' tokens and server metadata associated with this server.
+        TokenStore::deleteAllUserTokens($name);
         TokenStore::deleteServerMeta($name);
         self::resetCache();
 

@@ -20,6 +20,9 @@ namespace GeneroWP\Assistant\Llm;
  */
 final class SseStreamReader
 {
+    /** Cap buffered HTTP error body so a misbehaving upstream cannot exhaust PHP memory. */
+    private const MAX_ERROR_BODY_BYTES = 65536;
+
     /**
      * Stream the given POST request and dispatch parsed `data:` events.
      *
@@ -46,18 +49,23 @@ final class SseStreamReader
             CURLOPT_HTTPHEADER => $headers,
             CURLOPT_POSTFIELDS => $body,
             CURLOPT_RETURNTRANSFER => false,
+            CURLOPT_CONNECTTIMEOUT => 15,
+            CURLOPT_LOW_SPEED_LIMIT => 1,
+            CURLOPT_LOW_SPEED_TIME => 120,
             CURLOPT_WRITEFUNCTION => function ($ch, $chunk) use (
                 &$lineBuffer,
                 &$errorBody,
                 $onEvent,
                 $lineSkipper,
             ) {
-                // Non-200 responses are never SSE — buffer the whole body so
-                // the caller can decode the error envelope (most providers
-                // return JSON `{error:{message:...}}`).
+                // Non-200 responses are never SSE — buffer up to 64 KB so
+                // the caller can decode the error envelope without risking OOM.
                 $httpCode = curl_getinfo($ch, CURLINFO_HTTP_CODE);
                 if ($httpCode >= 400) {
-                    $errorBody .= $chunk;
+                    $remaining = self::MAX_ERROR_BODY_BYTES - strlen($errorBody);
+                    if ($remaining > 0) {
+                        $errorBody .= substr($chunk, 0, $remaining);
+                    }
 
                     return strlen($chunk);
                 }
@@ -72,6 +80,11 @@ final class SseStreamReader
         $httpCode = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
         $curlError = (string) curl_error($ch);
         curl_close($ch);
+
+        // Flush any trailing non-newline-terminated SSE line.
+        if ($httpCode < 400 && $lineBuffer !== '') {
+            self::processChunk("\n", $lineBuffer, $onEvent, $lineSkipper);
+        }
 
         return [
             'httpCode' => $httpCode,
@@ -105,28 +118,38 @@ final class SseStreamReader
         ?callable $lineSkipper = null,
     ): void {
         $lineBuffer .= $chunk;
-        while (($pos = strpos($lineBuffer, "\n")) !== false) {
-            $line = trim(substr($lineBuffer, 0, $pos));
-            $lineBuffer = substr($lineBuffer, $pos + 1);
+        $offset = 0;
+        while (($pos = strpos($lineBuffer, "\n", $offset)) !== false) {
+            $line = trim(substr($lineBuffer, $offset, $pos - $offset));
+            $offset = $pos + 1;
 
             // Standard SSE defaults: skip empty lines, comments (`:`), and
-            // `event:` headers. Providers can drop additional lines (e.g.
-            // OpenAI's `data: [DONE]`) via lineSkipper.
-            if ($line === '' || str_starts_with($line, ':') || str_starts_with($line, 'event: ')) {
+            // `event:` headers (with or without space after colon). Providers
+            // can drop additional lines (e.g. OpenAI's `data: [DONE]`) via lineSkipper.
+            if ($line === '' || str_starts_with($line, ':') || str_starts_with($line, 'event:')) {
                 continue;
             }
             if ($lineSkipper !== null && $lineSkipper($line)) {
                 continue;
             }
-            if (! str_starts_with($line, 'data: ')) {
+            if (! str_starts_with($line, 'data:')) {
                 continue;
             }
 
-            $event = json_decode(substr($line, 6), true);
+            $payload = substr($line, 5);
+            if (str_starts_with($payload, ' ')) {
+                $payload = substr($payload, 1);
+            }
+
+            $event = json_decode($payload, true);
             if (! is_array($event)) {
                 continue;
             }
             $onEvent($event);
+        }
+
+        if ($offset > 0) {
+            $lineBuffer = substr($lineBuffer, $offset);
         }
     }
 

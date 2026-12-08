@@ -141,9 +141,29 @@ function toolStatusLabel(name: string | undefined): string {
 
 // ── Public API ──────────────────────────────────────────────
 
+const modelListeners = new Set<(model: string) => void>();
+
+export function onModelChange(callback: (model: string) => void): () => void {
+  modelListeners.add(callback);
+  return () => {
+    modelListeners.delete(callback);
+  };
+}
+
+function notifyModelListeners(model: string): void {
+  for (const fn of modelListeners) {
+    fn(model);
+  }
+}
+
 export function setModel(model: string): void {
   currentModel = model;
-  localStorage.setItem("gds-assistant-model", model);
+  try {
+    localStorage.setItem("gds-assistant-model", model);
+  } catch {
+    // ignore
+  }
+  notifyModelListeners(model);
 }
 export function getModel(): string {
   return currentModel;
@@ -249,12 +269,74 @@ export interface ConversationDetail {
   [key: string]: unknown;
 }
 
+/**
+ * Fetch wrapper that automatically refreshes an expired WP REST cookie nonce
+ * (HTTP 403 `rest_cookie_invalid_nonce`) via admin-ajax and retries once.
+ * @param url
+ * @param init
+ */
+async function refreshWpRestNonce(): Promise<string | null> {
+  try {
+    const ajaxUrl =
+      (window as unknown as { ajaxurl?: string }).ajaxurl ||
+      "/wp-admin/admin-ajax.php";
+    const res = await fetch(`${ajaxUrl}?action=rest-nonce`, {
+      credentials: "same-origin",
+    });
+    if (!res.ok) {
+      return null;
+    }
+    const fresh = (await res.text()).trim();
+    if (fresh && fresh !== "0" && fresh !== "-1") {
+      window.gdsAssistant = window.gdsAssistant || {};
+      window.gdsAssistant.nonce = fresh;
+      return fresh;
+    }
+  } catch {
+    // Non-fatal — fall through with original 403.
+  }
+  return null;
+}
+
+async function fetchWithNonceRefresh(
+  url: string,
+  init: RequestInit = {},
+): Promise<Response> {
+  const buildHeaders = (nonce: string): Headers => {
+    const h = new Headers(init.headers);
+    h.set("X-WP-Nonce", nonce);
+    return h;
+  };
+  const currentNonce = window.gdsAssistant?.nonce || "";
+  const response = await fetch(url, {
+    ...init,
+    headers: buildHeaders(currentNonce),
+  });
+  if (response.status !== 403) {
+    return response;
+  }
+  // Peek at a clone to see whether WP rejected an expired nonce.
+  const bodyText = await response
+    .clone()
+    .text()
+    .catch(() => "");
+  if (!bodyText.includes("rest_cookie_invalid_nonce")) {
+    return response;
+  }
+  const freshNonce = await refreshWpRestNonce();
+  if (!freshNonce) {
+    return response;
+  }
+  return fetch(url, {
+    ...init,
+    headers: buildHeaders(freshNonce),
+  });
+}
+
 /** Fetch conversation list from the REST API. */
 export async function fetchConversations(): Promise<ConversationSummary[]> {
-  const { restUrl, nonce } = window.gdsAssistant || {};
-  const response = await fetch(`${restUrl}conversations`, {
-    headers: { "X-WP-Nonce": nonce || "" },
-  });
+  const { restUrl } = window.gdsAssistant || {};
+  const response = await fetchWithNonceRefresh(`${restUrl}conversations`);
   if (!response.ok) {
     return [];
   }
@@ -268,10 +350,10 @@ export async function fetchConversations(): Promise<ConversationSummary[]> {
 export async function fetchConversation(
   uuid: string,
 ): Promise<ConversationDetail | null> {
-  const { restUrl, nonce } = window.gdsAssistant || {};
-  const response = await fetch(`${restUrl}conversations/${uuid}`, {
-    headers: { "X-WP-Nonce": nonce || "" },
-  });
+  const { restUrl } = window.gdsAssistant || {};
+  const response = await fetchWithNonceRefresh(
+    `${restUrl}conversations/${uuid}`,
+  );
   if (!response.ok) {
     return null;
   }
@@ -294,6 +376,12 @@ interface ComposerAttachment {
 export interface OnNewMessage {
   content: string | UiContentPart[];
   attachments?: ComposerAttachment[];
+  /** Structured approval/denial decision sent via dedicated `tool_approval` REST param. */
+  toolApproval?: {
+    tool_use_id: string;
+    approved: boolean;
+    trust_host?: string;
+  };
   /** Tool results to resume after browser-side editor tools finish. */
   clientToolResults?: Array<{
     tool_use_id: string;
@@ -343,21 +431,35 @@ export interface AssistantRuntimeHandle {
  */
 export function useAssistantRuntime(): AssistantRuntimeHandle {
   const [messages, setMessages] = useState<UiMessage[]>([]);
+  const messagesRef = useRef<UiMessage[]>([]);
+  messagesRef.current = messages;
   const [isRunning, setIsRunning] = useState(false);
   // Queue of pending tool approvals. Each entry:
-  //   {toolUseId, toolName, input}
+  //   {toolUseId, toolName, input, trustableHost}
   // Kept as state (not ref) so mutations trigger re-renders and the
   // Approve/Deny UI appears/disappears correctly. Ordered by arrival.
   const [pendingApprovals, setPendingApprovals] = useState<PendingApproval[]>(
     [],
   );
+  const pendingApprovalsRef = useRef<PendingApproval[]>([]);
+  pendingApprovalsRef.current = pendingApprovals;
   // Map of tool_use_id -> { auditId, label, undone, caveats?, error? } for
   // actions the server reported as reversible. Drives the per-tool Undo button.
   const [undoableActions, setUndoableActions] = useState<
     Record<string, UndoableActionState>
   >({});
   const abortRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
   const onNewRef = useRef<((m: OnNewMessage) => Promise<void>) | null>(null);
+
+  // Abort any in-flight chat stream when the runtime unmounts.
+  useEffect(() => {
+    return () => {
+      requestSeqRef.current += 1;
+      abortRef.current?.abort();
+      abortRef.current = null;
+    };
+  }, []);
 
   const onNew = useCallback(async (message: OnNewMessage) => {
     // Build content blocks from text + attachments
@@ -370,14 +472,14 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
             ?.map((p) => (p.type === "text" ? p.text : ""))
             .join("") || "";
 
-    // Control messages (approval/denial, editor-tool results) — don't show in chat
+    // Control messages use dedicated structured fields (toolApproval or
+    // clientToolResults) — NEVER sniff user text prefixes so skills or pasted
+    // prompts cannot spoof approvals.
     const clientToolResults = Array.isArray(message.clientToolResults)
       ? message.clientToolResults
       : null;
-    const isControlMsg =
-      userText.startsWith("__tool_approved__:") ||
-      userText.startsWith("__tool_denied__:") ||
-      !!clientToolResults;
+    const toolApproval = message.toolApproval || null;
+    const isControlMsg = !!toolApproval || !!clientToolResults;
 
     if (userText && !isControlMsg) {
       contentBlocks.push({ type: "text", text: userText });
@@ -439,6 +541,11 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
       setMessages((prev) => [...prev, userMsg]);
     }
 
+    // Abort any prior active stream before starting a new one so two streams
+    // can never interleave into the same thread.
+    abortRef.current?.abort();
+    const reqSeq = ++requestSeqRef.current;
+
     setIsRunning(true);
     setRunStatus("Thinking…");
     const controller = new AbortController();
@@ -446,34 +553,36 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
     // When we chain into a client-tool resume, the resume's own send owns the
     // running state — don't let this stream's finally clear it.
     let resuming = false;
+    let rafId: number | null = null;
 
     try {
-      const { restUrl, nonce } = window.gdsAssistant || {};
-      // For control messages (approval/denial) the server's detectToolApproval
-      // expects the LAST message's content to be a STRING. Don't wrap it in a
-      // content-block array — that would make the content non-string and the
-      // server would miss the signal, fall into the regular-message branch,
-      // and call the LLM again (adding MORE pending approvals to the queue).
-      const requestContent = isControlMsg ? userText : contentBlocks;
-      const response = await fetch(`${restUrl}chat`, {
+      const { restUrl } = window.gdsAssistant || {};
+      const response = await fetchWithNonceRefresh(`${restUrl}chat`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",
-          "X-WP-Nonce": nonce || "",
         },
         body: JSON.stringify({
-          messages: [{ role: "user", content: requestContent }],
+          messages: isControlMsg
+            ? []
+            : [{ role: "user", content: contentBlocks }],
           conversation_id: currentConversationId || "",
           model: currentModel || "",
           max_tokens: currentMaxTokens || undefined,
           system_context: currentSystemContext || undefined,
           // Live block-editor state — enables the editor_* client tools.
           editor_context: getEditorContext(),
+          // Structured approval decision (replaces legacy text-prefix control messages).
+          tool_approval: toolApproval || undefined,
           // Present only when resuming after browser-executed editor tools.
           client_tool_results: clientToolResults || undefined,
         }),
         signal: controller.signal,
       });
+
+      if (requestSeqRef.current !== reqSeq) {
+        return;
+      }
 
       if (!response.ok) {
         const error = await response.text();
@@ -538,7 +647,7 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
 
       /** Render the current turn's parts into its own assistant message. */
       const updateCurrentTurn = (): void => {
-        if (!turnParts.length) {
+        if (!turnParts.length || requestSeqRef.current !== reqSeq) {
           return;
         }
         touchTurnTimestamp();
@@ -570,13 +679,36 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
         });
       };
 
+      // Coalesce rapid text_delta tokens to at most one React state update per
+      // animation frame, while flushing synchronously on structural events.
+      const flushScheduledUpdate = (): void => {
+        if (rafId !== null) {
+          cancelAnimationFrame(rafId);
+          rafId = null;
+          updateCurrentTurn();
+        }
+      };
+      const scheduleTurnUpdate = (): void => {
+        if (rafId !== null) {
+          return;
+        }
+        rafId = requestAnimationFrame(() => {
+          rafId = null;
+          updateCurrentTurn();
+        });
+      };
+
       for await (const event of parseSSE(response.body!)) {
+        if (requestSeqRef.current !== reqSeq) {
+          break;
+        }
         switch (event.type) {
           case "text_delta": {
             // If we saw tool results and now text is coming in, the LLM is
             // starting a new reasoning round. Flush the previous turn so the
             // next message is fresh.
             if (sawToolResultInTurn) {
+              flushScheduledUpdate();
               flushTurn();
               sawToolResultInTurn = false;
             }
@@ -585,10 +717,12 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
             setRunStatus("");
             const idx = ensureTextPart();
             (turnParts[idx] as UiTextPart).text += event.data.text;
+            scheduleTurnUpdate();
             break;
           }
 
           case "tool_use_start": {
+            flushScheduledUpdate();
             // If the previous round already produced results and the LLM is
             // now invoking another tool (even without text in between), flush
             // so the new round is its own assistant message.
@@ -621,6 +755,7 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
           }
 
           case "tool_result": {
+            flushScheduledUpdate();
             const toolId = event.data.tool_use_id || "";
 
             // Queue posts a content-writing ability saved for validation.
@@ -653,11 +788,11 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
             } else if (toolId) {
               // Approval flow: the tool-call card lives in an earlier, already
               // rendered message (the approval turn), not this fresh turn.
-              // Update the first unfilled match in place so it flips from
-              // "Approval required" to Done/Error and the Undo button appears.
-              let patched = false;
-              setMessages((prev) =>
-                prev.map((m) => {
+              // Keep `patched` inside the updater so React StrictMode double
+              // invocation never sees stale closure state.
+              setMessages((prev) => {
+                let patched = false;
+                return prev.map((m) => {
                   if (
                     patched ||
                     m.role !== "assistant" ||
@@ -684,8 +819,8 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
                     return p;
                   });
                   return changed ? { ...m, content } : m;
-                }),
-              );
+                });
+              });
             }
 
             // Record undo info (keyed by tool id) so ToolCallFallback can show
@@ -724,6 +859,7 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
           }
 
           case "tool_approval_required": {
+            flushScheduledUpdate();
             const toolLabel =
               event.data.tool_name?.replace("__", "/") || "unknown";
             const toolId = event.data.tool_use_id || "";
@@ -778,6 +914,7 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
           }
 
           case "ask_user": {
+            flushScheduledUpdate();
             const idx = ensureTextPart();
             const textPart = turnParts[idx] as UiTextPart;
             textPart.text += `\n\n> **${event.data.question || "Confirm?"}**\n`;
@@ -787,14 +924,17 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
                 .join("\n");
             }
             textPart.text += "\n\n_Reply below to continue._\n";
+            updateCurrentTurn();
             break;
           }
 
           case "error": {
+            flushScheduledUpdate();
             const idx = ensureTextPart();
             (
               turnParts[idx] as UiTextPart
             ).text += `\n\n**Error:** ${event.data.message}\n`;
+            updateCurrentTurn();
             break;
           }
 
@@ -805,6 +945,7 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
             }
             if (event.data.model) {
               currentModel = event.data.model;
+              notifyModelListeners(currentModel);
             }
             break;
 
@@ -831,13 +972,16 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
             break;
 
           case "message_stop":
+            flushScheduledUpdate();
             break;
         }
+      }
 
-        // Update current turn's message in-place for streaming
-        if (turnParts.length) {
-          updateCurrentTurn();
-        }
+      // Ensure any final rAF-coalesced text_delta is rendered before resuming/finishing.
+      flushScheduledUpdate();
+
+      if (requestSeqRef.current !== reqSeq) {
+        return;
       }
 
       // Run any editor tools the server delegated, then resume the loop by
@@ -900,7 +1044,10 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
         }
       }
     } catch (err) {
-      if ((err as Error).name !== "AbortError") {
+      if (
+        (err as Error).name !== "AbortError" &&
+        requestSeqRef.current === reqSeq
+      ) {
         setMessages((prev) => [
           ...prev,
           {
@@ -913,9 +1060,13 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
         ]);
       }
     } finally {
-      // If we handed off to a client-tool resume, let that send manage the
-      // running state + abort controller instead of tearing them down here.
-      if (!resuming) {
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      // If we handed off to a client-tool resume or another request superseded
+      // this one, let that request manage running state + abort controller.
+      if (!resuming && requestSeqRef.current === reqSeq) {
         setIsRunning(false);
         setRunStatus("");
         abortRef.current = null;
@@ -929,8 +1080,19 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
 
   /** Load an old conversation's messages into the UI. */
   const loadConversation = useCallback(async (uuid: string): Promise<void> => {
-    currentConversationId = uuid;
-    persistConversationId(uuid);
+    // Abort any in-flight stream and invalidate stale responses.
+    const reqSeq = ++requestSeqRef.current;
+    abortRef.current?.abort();
+    abortRef.current = null;
+    setIsRunning(false);
+    setRunStatus("");
+    setPendingApprovals([]);
+    setUndoableActions({});
+    postsToValidate.clear();
+    lastReportedIssues.clear();
+
+    currentConversationId = uuid || null;
+    persistConversationId(uuid || null);
 
     if (!uuid) {
       setMessages([]);
@@ -938,6 +1100,9 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
     }
 
     const conv = await fetchConversation(uuid);
+    if (requestSeqRef.current !== reqSeq) {
+      return;
+    }
     if (!conv?.messages?.length) {
       // The conversation is gone (e.g. deleted) — drop the stale pointer so we
       // don't keep trying to restore it on future page loads.
@@ -950,9 +1115,6 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
     // Restore token usage
     sessionUsage.inputTokens = Number(conv.total_input_tokens) || 0;
     sessionUsage.outputTokens = Number(conv.total_output_tokens) || 0;
-    // Historical conversations don't have per-turn cache breakdowns, so
-    // estimate using full input price. This over-estimates slightly vs real
-    // cost (which had cache discounts) but is the safest approximation.
     const pricing = window.gdsAssistant?.modelPricing?.[currentModel] || [
       3, 15,
     ];
@@ -967,9 +1129,12 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
       });
     }
 
-    // Build a map of tool_use_id → result content from stored messages
-    // so we can show input+output in the abbr tooltip for history.
-    const toolResultMap: Record<string, string> = {};
+    // Build a map of tool_use_id → parsed result (parse BEFORE any display
+    // truncation so JSON > 800 chars isn't corrupted into broken strings).
+    const toolResultMap: Record<
+      string,
+      { result: string | Record<string, unknown>; isError: boolean }
+    > = {};
     for (const m of conv.messages) {
       if (m.role !== "user" || !Array.isArray(m.content)) {
         continue;
@@ -979,42 +1144,71 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
           const raw =
             typeof block.content === "string"
               ? block.content
-              : JSON.stringify(block.content || "");
-          toolResultMap[block.tool_use_id] = raw.slice(0, 800);
+              : JSON.stringify(block.content ?? "");
+          let parsed: string | Record<string, unknown>;
+          if (!raw) {
+            parsed = {};
+          } else {
+            try {
+              const decoded = JSON.parse(raw);
+              if (
+                decoded &&
+                typeof decoded === "object" &&
+                !Array.isArray(decoded)
+              ) {
+                parsed = decoded as Record<string, unknown>;
+              } else if (typeof decoded === "string") {
+                parsed =
+                  decoded.length > 4000
+                    ? `${decoded.slice(0, 4000)}…`
+                    : decoded;
+              } else {
+                parsed = { result: decoded };
+              }
+            } catch {
+              parsed = raw.length > 4000 ? `${raw.slice(0, 4000)}…` : raw;
+            }
+          }
+          toolResultMap[block.tool_use_id] = {
+            result: parsed,
+            isError: !!(block as { is_error?: boolean }).is_error,
+          };
         }
       }
     }
 
-    // Convert stored messages to structured UI format
+    // Convert stored messages to structured UI format (preserving user images).
     const uiMessages = conv.messages
       .filter((m) => m.role === "user" || m.role === "assistant")
       .reduce<UiMessage[]>((acc, m) => {
         if (m.role === "user") {
-          const text =
-            typeof m.content === "string"
-              ? m.content
-              : (m.content || [])
-                  .filter(
-                    (p): p is WireContentBlock & { type: "text" } =>
-                      p.type === "text",
-                  )
-                  .map((p) => p.text)
-                  .join("");
-          if (!text) {
+          const userParts: UiContentPart[] = [];
+          if (typeof m.content === "string") {
+            if (m.content) {
+              userParts.push({ type: "text", text: m.content });
+            }
+          } else if (Array.isArray(m.content)) {
+            for (const block of m.content) {
+              if (block.type === "text" && block.text) {
+                userParts.push({ type: "text", text: block.text });
+              } else if (block.type === "image") {
+                userParts.push(block as unknown as UiContentPart);
+              }
+            }
+          }
+          if (!userParts.length) {
             return acc;
           }
           acc.push({
             id: nextMessageId(),
             role: "user",
-            content: [{ type: "text", text }],
+            content: userParts,
             timestamp: m.ts || undefined,
           });
           return acc;
         }
 
         // Assistant: build structured parts from stored content.
-        // Stored content may be either a plain string (legacy) or the
-        // blocks array; normalise both into a blocks list.
         const parts: UiContentPart[] = [];
         let blocks: WireContentBlock[];
         if (typeof m.content === "string") {
@@ -1029,22 +1223,14 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
           if (block.type === "text" && block.text) {
             parts.push({ type: "text", text: block.text });
           } else if (block.type === "tool_use") {
-            // Restore as a real tool-call part (matching the live stream).
-            // No Undo button on history — the stored conversation doesn't
-            // carry the audit-log id; undo is offered on live actions only.
-            const raw = toolResultMap[block.id] || "";
-            let result: string | Record<string, unknown> = raw;
-            try {
-              result = raw ? JSON.parse(raw) : {};
-            } catch {
-              /* keep the raw string if it isn't JSON */
-            }
+            const entry = toolResultMap[block.id];
             parts.push({
               type: "tool-call",
               toolCallId: block.id,
               toolName: (block.name || "").replace("__", "/"),
               args: block.input || {},
-              result,
+              result: entry ? entry.result : {},
+              isError: entry?.isError || false,
             });
           }
         }
@@ -1064,10 +1250,6 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
 
     setMessages(uiMessages);
 
-    // Restore the pending-approval queue from any pending_approval stubs
-    // that still exist in stored conversation — so the Approve/Deny UI
-    // comes back after a page reload without the user having to send
-    // another message first.
     const restored = restorePendingApprovalsFromHistory(conv.messages || []);
     setPendingApprovals(restored);
   }, []);
@@ -1132,48 +1314,63 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
     };
   }, []);
 
-  // Edit: truncate conversation to the edited message and re-send
+  // Edit: start from the edited message without diverging from server DB history.
   const onEdit = useCallback(
     (message: OnNewMessage & { parentId?: string }) => {
+      const prev = messagesRef.current;
       const parentId = message.parentId;
-      setMessages((prev) => {
-        const idx = prev.findIndex((m) => m.id === parentId);
-        return idx >= 0 ? prev.slice(0, idx) : prev;
-      });
+      const idx = parentId ? prev.findIndex((m) => m.id === parentId) : -1;
+      // Server conversation history is append-only; if truncating back to the
+      // beginning, start a fresh conversation so client and DB stay in sync.
+      if (idx === 0 || (!parentId && prev.length > 0)) {
+        currentConversationId = null;
+        persistConversationId(null);
+      }
+      if (idx >= 0) {
+        setMessages(prev.slice(0, idx));
+      }
       onNew(message);
     },
     [onNew],
   );
 
-  // Reload: re-send from a parent message (retry)
+  // Reload: re-send from a parent message (retry) — side effects live outside setMessages.
   const onReload = useCallback(
     (parentId: string | undefined) => {
-      setMessages((prev) => {
-        if (!parentId) {
-          return [];
-        }
-        const idx = prev.findIndex((m) => m.id === parentId);
-        const truncated = idx >= 0 ? prev.slice(0, idx + 1) : prev;
-        const lastUser = [...truncated]
-          .reverse()
-          .find((m) => m.role === "user");
-        if (lastUser) {
-          const text = Array.isArray(lastUser.content)
-            ? lastUser.content
-                .map((p) => (p.type === "text" ? p.text : ""))
-                .join("")
-            : lastUser.content || "";
-          if (text) {
-            setTimeout(() => onNew({ content: text }), 0);
-          }
-        }
-        return truncated;
-      });
+      const prev = messagesRef.current;
+      if (!parentId) {
+        currentConversationId = null;
+        persistConversationId(null);
+        setMessages([]);
+        return;
+      }
+      const idx = prev.findIndex((m) => m.id === parentId);
+      const truncated = idx >= 0 ? prev.slice(0, idx + 1) : prev;
+      const lastUser = [...truncated].reverse().find((m) => m.role === "user");
+      if (!lastUser) {
+        setMessages(truncated);
+        return;
+      }
+      const text = Array.isArray(lastUser.content)
+        ? lastUser.content
+            .map((p) => (p.type === "text" ? p.text : ""))
+            .join("")
+        : lastUser.content || "";
+      if (truncated.length <= 1) {
+        currentConversationId = null;
+        persistConversationId(null);
+      }
+      // Drop the old trailing user copy so onNew re-appends it cleanly once.
+      const beforeLastUser = truncated.filter((m) => m.id !== lastUser.id);
+      setMessages(beforeLastUser);
+      if (text) {
+        onNew({ content: text });
+      }
     },
     [onNew],
   );
 
-  // Background upload promises keyed by attachment ID
+  // Background upload promises & object URLs keyed by attachment ID
   const uploadPromises = useRef<
     Record<
       string,
@@ -1183,6 +1380,15 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
       }>
     >
   >({});
+  const previewUrls = useRef<Record<string, string>>({});
+
+  const revokePreviewUrl = useCallback((id: string) => {
+    const url = previewUrls.current[id];
+    if (url) {
+      URL.revokeObjectURL(url);
+      delete previewUrls.current[id];
+    }
+  }, []);
 
   const attachmentAdapter = useMemo(
     () => ({
@@ -1190,16 +1396,31 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
       async add({ file }: { file: File }) {
         const id = Math.random().toString(36).slice(2);
         const previewUrl = URL.createObjectURL(file);
+        previewUrls.current[id] = previewUrl;
 
         // Start upload in background — don't await
-        const { nonce, restBase } = window.gdsAssistant || {};
+        const { restBase } = window.gdsAssistant || {};
         const formData = new FormData();
         formData.append("file", file);
-        uploadPromises.current[id] = fetch(`${restBase}media?gds_assistant=1`, {
-          method: "POST",
-          headers: { "X-WP-Nonce": nonce || "" },
-          body: formData,
-        }).then((r) => r.json());
+        uploadPromises.current[id] = fetchWithNonceRefresh(
+          `${restBase}media?gds_assistant=1`,
+          {
+            method: "POST",
+            body: formData,
+          },
+        ).then(async (r) => {
+          if (!r.ok) {
+            throw new Error(`Media upload failed (${r.status})`);
+          }
+          const media = (await r.json()) as {
+            source_url?: string;
+            id?: number;
+          };
+          if (!media?.source_url) {
+            throw new Error("Media upload response missing source_url");
+          }
+          return media;
+        });
 
         // Return immediately with local preview
         return {
@@ -1221,17 +1442,20 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
         // Wait for background upload to finish
         const uploadResult = uploadPromises.current[attachment.id];
         delete uploadPromises.current[attachment.id];
+        revokePreviewUrl(attachment.id);
 
         if (uploadResult) {
           try {
             const media = await uploadResult;
-            return {
-              ...attachment,
-              status: { type: "complete" },
-              content: [
-                { type: "image", image: media.source_url, mediaId: media.id },
-              ],
-            };
+            if (media?.source_url) {
+              return {
+                ...attachment,
+                status: { type: "complete" },
+                content: [
+                  { type: "image", image: media.source_url, mediaId: media.id },
+                ],
+              };
+            }
           } catch {
             // Fall through to base64
           }
@@ -1254,9 +1478,10 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
       },
       async remove(attachment: { id: string }) {
         delete uploadPromises.current[attachment.id];
+        revokePreviewUrl(attachment.id);
       },
     }),
-    [],
+    [revokePreviewUrl],
   );
 
   const adapter = useMemo(
@@ -1302,181 +1527,156 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
       }
       onNewRef.current?.({ content: text });
     };
-    window.gdsAssistant.openChat = () => {
-      const trigger = document.querySelector<HTMLElement>(
-        ".gds-assistant__trigger",
-      );
-      if (trigger && trigger.getAttribute("data-state") !== "open") {
-        trigger.click();
-      }
-    };
     return () => {
       if (!window.gdsAssistant) {
         return;
       }
       delete window.gdsAssistant.sendChatMessage;
-      delete window.gdsAssistant.openChat;
     };
   }, []);
 
-  // Approve/Deny always act on the FIRST pending approval; the server
-  // batch-resolves ALL currently-pending stubs when any one is approved or
-  // denied (see ChatEndpoint::handleToolApproval), so one click covers the
-  // whole queue.
+  // Approve/Deny read from pendingApprovalsRef and issue the structured
+  // `tool_approval` REST request OUTSIDE the React state updater (safe under
+  // StrictMode/Concurrent rendering).
   const approveToolCall = useCallback(
     (options: { trustHost?: boolean } = {}) => {
-      setPendingApprovals((q) => {
-        if (!q.length) {
-          return q;
-        }
-        const [first] = q;
-        // If the user clicked "Approve & trust domain", append a |trust:HOST
-        // suffix so the server can persist the host to the trusted list.
-        const trust =
-          options.trustHost && first!.trustableHost
-            ? `|trust:${first!.trustableHost}`
-            : "";
-        onNewRef.current?.({
-          content: `__tool_approved__:${first!.toolUseId}${trust}`,
-        });
-        // The server batch-resolves the WHOLE pending queue from one approval
-        // (see ChatEndpoint::handleToolApproval), so clear all of it — not just
-        // the first — otherwise the approval bar lingers for the siblings.
-        // If anything is still genuinely pending server-side, the next message
-        // re-surfaces it (resurfacePendingApprovals).
-        return [];
+      const queue = pendingApprovalsRef.current;
+      if (!queue.length) {
+        return;
+      }
+      const [first] = queue;
+      // Only send trust_host when all pending approvals share the same host.
+      const hosts = queue.map((p) => p.trustableHost).filter(Boolean);
+      const uniformHost =
+        hosts.length === queue.length && new Set(hosts).size === 1
+          ? hosts[0] || undefined
+          : undefined;
+      setPendingApprovals([]);
+      onNewRef.current?.({
+        content: "",
+        toolApproval: {
+          tool_use_id: first!.toolUseId,
+          approved: true,
+          trust_host: options.trustHost ? uniformHost : undefined,
+        },
       });
     },
     [],
   );
 
   const denyToolCall = useCallback(() => {
-    setPendingApprovals((q) => {
-      if (!q.length) {
-        return q;
-      }
-      const [first] = q;
-      onNewRef.current?.({
-        content: `__tool_denied__:${first!.toolUseId}`,
-      });
-      // Denial is batch-resolved server-side too — clear the whole queue.
-      return [];
+    const queue = pendingApprovalsRef.current;
+    if (!queue.length) {
+      return;
+    }
+    const [first] = queue;
+    setPendingApprovals([]);
+    onNewRef.current?.({
+      content: "",
+      toolApproval: {
+        tool_use_id: first!.toolUseId,
+        approved: false,
+      },
     });
   }, []);
 
-  // Retry a single failed tool call by re-executing it with the same args.
-  // Currently supports CLIENT-executed tools only (editor__* operate on the
-  // live block editor); for server-side tools the user gets a clear message
-  // because real retry requires a new backend round-trip (see #38 for the
-  // server-side proposal).
-  //
-  // Behaviour:
-  //  - Patches the failed tool-call part in-place: replaces result + isError
-  //    on success, replaces just result if the retry also fails.
-  //  - The LLM sees the retried result in the conversation history on its
-  //    next turn — no auto-resend, no re-prompt.
   const [retryingIds, setRetryingIds] = useState<Set<string>>(() => new Set());
-  const retryToolCall = useCallback(
-    async (toolCallId: string) => {
-      if (!toolCallId) {
-        return;
-      }
+  const retryToolCall = useCallback(async (toolCallId: string) => {
+    if (!toolCallId) {
+      return;
+    }
 
-      // Locate the tool-call part across the message history. Iterate from the
-      // end since retries are almost always on the most recent error.
-      let target: UiToolCallPart | null = null;
-      let messageId: string | null = null;
-      for (let i = messages.length - 1; i >= 0; i--) {
-        const m = messages[i]!;
-        const content = Array.isArray(m.content) ? m.content : [];
-        const part = content.find(
-          (p): p is UiToolCallPart =>
-            p.type === "tool-call" && p.toolCallId === toolCallId,
-        );
-        if (part) {
-          target = part;
-          messageId = m.id;
-          break;
-        }
+    // Read from messagesRef so retryToolCall has [] deps and never invalidates
+    // UndoContext on every streaming token.
+    const currentMessages = messagesRef.current;
+    let target: UiToolCallPart | null = null;
+    let messageId: string | null = null;
+    for (let i = currentMessages.length - 1; i >= 0; i--) {
+      const m = currentMessages[i]!;
+      const content = Array.isArray(m.content) ? m.content : [];
+      const part = content.find(
+        (p): p is UiToolCallPart =>
+          p.type === "tool-call" && p.toolCallId === toolCallId,
+      );
+      if (part) {
+        target = part;
+        messageId = m.id;
+        break;
       }
-      if (!target || !messageId) {
-        return;
-      }
+    }
+    if (!target || !messageId) {
+      return;
+    }
 
-      // Only client-executed tools can be safely retried locally. Server tools
-      // are part of the LLM stream's tool-use cycle and need a fresh backend
-      // round-trip to replay — outside this PR's scope.
-      if (!target.toolName?.startsWith("editor__")) {
-        // eslint-disable-next-line no-alert
-        window.alert(
-          `Retry is currently supported for client-side editor tools only.\n\n` +
-            `For "${target.toolName}", please re-send the original prompt or ` +
-            `edit your message and resend.`,
-        );
-        return;
-      }
+    // UI normalizes `editor__x` to `editor/x`; convert back to wire name.
+    const wireName = (target.toolName || "").replace("/", "__");
+    if (!wireName.startsWith("editor__")) {
+      // eslint-disable-next-line no-alert
+      window.alert(
+        `Retry is currently supported for client-side editor tools only.\n\n` +
+          `For "${target.toolName}", please re-send the original prompt or ` +
+          `edit your message and resend.`,
+      );
+      return;
+    }
 
+    setRetryingIds((s) => {
+      const next = new Set(s);
+      next.add(toolCallId);
+      return next;
+    });
+    try {
+      const newResult = await executeClientTool(wireName, target.args);
+      const isError = !!(newResult && newResult.error);
+
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id !== messageId) {
+            return m;
+          }
+          const content = Array.isArray(m.content) ? m.content : [];
+          return {
+            ...m,
+            content: content.map((p) =>
+              p.type === "tool-call" && p.toolCallId === toolCallId
+                ? { ...p, result: newResult, isError }
+                : p,
+            ),
+          };
+        }),
+      );
+    } catch (e) {
+      setMessages((prev) =>
+        prev.map((m) => {
+          if (m.id !== messageId) {
+            return m;
+          }
+          const content = Array.isArray(m.content) ? m.content : [];
+          return {
+            ...m,
+            content: content.map((p) =>
+              p.type === "tool-call" && p.toolCallId === toolCallId
+                ? { ...p, result: { error: String(e) }, isError: true }
+                : p,
+            ),
+          };
+        }),
+      );
+    } finally {
       setRetryingIds((s) => {
         const next = new Set(s);
-        next.add(toolCallId);
+        next.delete(toolCallId);
         return next;
       });
-      try {
-        const newResult = await executeClientTool(target.toolName, target.args);
-        const isError = !!(newResult && newResult.error);
-
-        setMessages((prev) =>
-          prev.map((m) => {
-            if (m.id !== messageId) {
-              return m;
-            }
-            const content = Array.isArray(m.content) ? m.content : [];
-            return {
-              ...m,
-              content: content.map((p) =>
-                p.type === "tool-call" && p.toolCallId === toolCallId
-                  ? { ...p, result: newResult, isError }
-                  : p,
-              ),
-            };
-          }),
-        );
-      } catch (e) {
-        // Re-execution threw (rather than returning an error result) — surface
-        // it as the new result so the user can see what changed.
-        setMessages((prev) =>
-          prev.map((m) => {
-            if (m.id !== messageId) {
-              return m;
-            }
-            const content = Array.isArray(m.content) ? m.content : [];
-            return {
-              ...m,
-              content: content.map((p) =>
-                p.type === "tool-call" && p.toolCallId === toolCallId
-                  ? { ...p, result: { error: String(e) }, isError: true }
-                  : p,
-              ),
-            };
-          }),
-        );
-      } finally {
-        setRetryingIds((s) => {
-          const next = new Set(s);
-          next.delete(toolCallId);
-          return next;
-        });
-      }
-    },
-    [messages],
-  );
+    }
+  }, []);
 
   // Undo a single past action by its audit-log id. Direct REST call (no chat
   // turn) — see Api\UndoEndpoint. Updates the per-tool undo state so the
   // button can show "Undone" / surface caveats.
   const undoAction = useCallback(
     async (toolCallId: string, auditId: number) => {
-      const { restUrl, nonce } = window.gdsAssistant || {};
+      const { restUrl } = window.gdsAssistant || {};
       setUndoableActions((prev) =>
         prev[toolCallId]
           ? {
@@ -1490,11 +1690,10 @@ export function useAssistantRuntime(): AssistantRuntimeHandle {
           : prev,
       );
       try {
-        const res = await fetch(`${restUrl}undo`, {
+        const res = await fetchWithNonceRefresh(`${restUrl}undo`, {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
-            "X-WP-Nonce": nonce || "",
           },
           body: JSON.stringify({ id: auditId }),
         });
@@ -1597,25 +1796,43 @@ async function validateWrittenPosts(
   const queued = [...postsToValidate];
   postsToValidate.clear();
 
-  const reports = [];
-  for (const [postId, toolIds] of queued) {
-    const issues = await validateSavedPost(postId);
-    if (!issues) {
-      continue;
+  const reports: Array<{
+    postId: number;
+    issues: NonNullable<Awaited<ReturnType<typeof validateSavedPost>>>;
+  }> = [];
+
+  // Validate written posts in parallel with bounded concurrency (5) so bulk
+  // writes don't pay sequential network RTTs.
+  const CONCURRENCY = 5;
+  let cursor = 0;
+  const worker = async (): Promise<void> => {
+    while (cursor < queued.length) {
+      const entry = queued[cursor++];
+      if (!entry) {
+        break;
+      }
+      const [postId, toolIds] = entry;
+      const issues = await validateSavedPost(postId);
+      if (!issues) {
+        continue;
+      }
+      if (!issues.length) {
+        lastReportedIssues.delete(postId);
+        continue;
+      }
+      const lines = formatBlockIssues(issues);
+      onIssues(toolIds, lines);
+      const signature = lines.join("\n");
+      if (lastReportedIssues.get(postId) === signature) {
+        continue;
+      }
+      lastReportedIssues.set(postId, signature);
+      reports.push({ postId, issues });
     }
-    if (!issues.length) {
-      lastReportedIssues.delete(postId);
-      continue;
-    }
-    const lines = formatBlockIssues(issues);
-    onIssues(toolIds, lines);
-    const signature = lines.join("\n");
-    if (lastReportedIssues.get(postId) === signature) {
-      continue;
-    }
-    lastReportedIssues.set(postId, signature);
-    reports.push({ postId, issues });
-  }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(CONCURRENCY, queued.length) }, worker),
+  );
 
   return sendFollowUp && reports.length
     ? buildValidationFollowUp(reports)

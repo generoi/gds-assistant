@@ -33,12 +33,44 @@ class SmartProvider implements LlmProviderInterface
         ?string $systemPrompt = null,
     ): array {
         $provider = $this->selectProvider($messages);
+        $hasOutput = false;
+        $preOutputError = null;
+
+        $interceptOnEvent = function (string $type, array $data) use ($onEvent, &$hasOutput, &$preOutputError): void {
+            if ($type === 'error' && ! $hasOutput) {
+                $preOutputError = $data;
+
+                return;
+            }
+            if ($type === 'text_delta' || $type === 'tool_use_start') {
+                $hasOutput = true;
+            }
+            $onEvent($type, $data);
+        };
 
         try {
-            return $provider->stream($messages, $tools, $onEvent, $systemPrompt);
+            $blocks = $provider->stream($messages, $tools, $interceptOnEvent, $systemPrompt);
+
+            if ($preOutputError !== null && ! $hasOutput) {
+                $fallback = $this->resolveFallback();
+                if ($fallback) {
+                    $errMsg = (string) ($preOutputError['message'] ?? 'unknown error');
+                    error_log("[gds-assistant] SmartProvider: {$this->providerName} failed ({$errMsg}), falling back to {$fallback->name()}");
+                    $onEvent('text_delta', [
+                        'text' => "\n_Provider unavailable, switched to fallback._\n",
+                    ]);
+
+                    return $fallback->stream($messages, $tools, $onEvent, $systemPrompt);
+                }
+
+                // No fallback available — forward the original error event.
+                $onEvent('error', $preOutputError);
+            }
+
+            return $blocks;
         } catch (\Throwable $e) {
-            // Primary provider failed — try cross-provider fallback.
-            $fallback = $this->resolveFallback();
+            // Primary provider threw — try cross-provider fallback if nothing was streamed yet.
+            $fallback = ! $hasOutput ? $this->resolveFallback() : null;
             if ($fallback) {
                 error_log("[gds-assistant] SmartProvider: {$this->providerName} failed ({$e->getMessage()}), falling back to {$fallback->name()}");
                 $onEvent('text_delta', [

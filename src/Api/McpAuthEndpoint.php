@@ -2,6 +2,7 @@
 
 namespace GeneroWP\Assistant\Api;
 
+use GeneroWP\Assistant\Mcp\McpServerConfig;
 use GeneroWP\Assistant\Mcp\OAuthAuth;
 use GeneroWP\Assistant\Mcp\ServerRegistry;
 use GeneroWP\Assistant\Mcp\TokenStore;
@@ -138,6 +139,7 @@ class McpAuthEndpoint
                     'scopes' => $server->auth['scopes'] ?? [],
                     'client_id' => $server->auth['client_id'] ?? '',
                     'has_client_secret' => ! empty($server->auth['client_secret']),
+                    'has_token' => ! empty($server->auth['token']),
                     'env' => $server->auth['env'] ?? '',
                 ];
             }
@@ -156,6 +158,14 @@ class McpAuthEndpoint
     {
         $name = sanitize_key((string) $request->get_param('name'));
         $url = esc_url_raw((string) $request->get_param('url'));
+        if (! McpServerConfig::isValidEndpointUrl($url)) {
+            return new \WP_Error(
+                'invalid_url',
+                'MCP server URL must be a valid external https:// URL (or http:// on localhost).',
+                ['status' => 400],
+            );
+        }
+
         $label = $request->get_param('label');
         $label = is_string($label) ? sanitize_text_field($label) : null;
         $authParam = $request->get_param('auth');
@@ -167,7 +177,17 @@ class McpAuthEndpoint
             $auth['type'] = sanitize_key((string) $auth['type']);
         }
         if (! empty($auth['env'])) {
-            $auth['env'] = preg_replace('/[^A-Z0-9_]/', '', strtoupper((string) $auth['env']));
+            $envName = preg_replace('/[^A-Z0-9_]/', '', strtoupper((string) $auth['env']));
+            // Restrict UI-configured env vars to a dedicated prefix so an admin
+            // UI request cannot reference DB_PASSWORD, AUTH_KEY, OPENAI_API_KEY, etc.
+            if (! is_string($envName) || ! preg_match('/^GDS_ASSISTANT_MCP_[A-Z0-9_]+$/', $envName)) {
+                return new \WP_Error(
+                    'invalid_env',
+                    'Environment variable name must start with GDS_ASSISTANT_MCP_ (e.g. GDS_ASSISTANT_MCP_TOKEN).',
+                    ['status' => 400],
+                );
+            }
+            $auth['env'] = $envName;
         }
         if (isset($auth['scopes']) && is_array($auth['scopes'])) {
             $auth['scopes'] = array_values(array_filter(array_map('sanitize_text_field', $auth['scopes'])));
@@ -184,6 +204,8 @@ class McpAuthEndpoint
             return $result;
         }
 
+        self::clearToolsCache($name, get_current_user_id());
+
         return new \WP_REST_Response(['created' => true, 'name' => $name], 201);
     }
 
@@ -196,17 +218,16 @@ class McpAuthEndpoint
         $name = $request['name'];
         $userId = get_current_user_id();
 
-        // Also drop this user's tokens for the server, so the disconnect
-        // is complete rather than leaving orphan meta.
-        TokenStore::deleteUserTokens($name, $userId);
-        self::clearToolsCache($name, $userId);
-
         $result = ServerRegistry::deleteAdminServer($name);
         if (is_wp_error($result)) {
             $result->add_data(['status' => $result->get_error_code() === 'not_found' ? 404 : 400]);
 
             return $result;
         }
+
+        // ServerRegistry::deleteAdminServer() already purges all users' tokens.
+        // Clear both per-user and shared tools caches.
+        self::clearToolsCache($name, $userId);
 
         return new \WP_REST_Response(['deleted' => true]);
     }
@@ -325,6 +346,7 @@ class McpAuthEndpoint
 
     private static function clearToolsCache(string $serverName, int $userId): void
     {
+        delete_transient('gds_assistant_mcp_tools_'.$serverName);
         delete_transient('gds_assistant_mcp_tools_'.$serverName.'_u'.$userId);
     }
 }

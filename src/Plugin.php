@@ -4,6 +4,8 @@ namespace GeneroWP\Assistant;
 
 class Plugin
 {
+    private const SKILLS_CACHE_TRANSIENT = 'gds_assistant_published_skills';
+
     protected static ?self $instance = null;
 
     public readonly string $file;
@@ -51,6 +53,7 @@ class Plugin
         add_action('init', [$this, 'registerPostTypes']);
         add_action('admin_enqueue_scripts', [$this, 'enqueueAdminAssets']);
         add_action('rest_api_init', [$this, 'registerRestRoutes']);
+        add_action('enqueue_block_editor_assets', [$this, 'enqueueBlockEditorAssets']);
         add_action('enqueue_block_editor_assets', [$this, 'enqueueSkillEditorAssets']);
         add_action('gds-assistant/register_tools', [$this, 'registerToolProviders']);
 
@@ -64,13 +67,25 @@ class Plugin
 
         add_action('rest_insert_attachment', [$this, 'tagAssistantUpload']);
 
+        // Guard scheduled skills against non-admin content edits and bust
+        // published skills cache whenever a skill changes.
+        add_action('save_post_assistant_skill', [$this, 'guardAndBustSkill'], 10, 2);
+        add_action('updated_post_meta', [$this, 'onSkillMetaChanged'], 10, 4);
+        add_action('added_post_meta', [$this, 'onSkillMetaChanged'], 10, 4);
+        add_action('deleted_post_meta', [$this, 'onSkillMetaChanged'], 10, 4);
+        add_action('trashed_post', [$this, 'maybeBustSkillsCache']);
+        add_action('untrashed_post', [$this, 'maybeBustSkillsCache']);
+
         // Bust system prompt cache when relevant data changes
         add_action('update_option_gds_assistant_custom_prompt', [Llm\SystemPrompt::class, 'bustCache']);
         add_action('update_option_gds_assistant_auto_memory', [Llm\SystemPrompt::class, 'bustCache']);
         add_action('save_post_assistant_memory', [Llm\SystemPrompt::class, 'bustCache']);
         add_action('delete_post', function (int $postId) {
-            if (get_post_type($postId) === 'assistant_memory') {
+            $postType = get_post_type($postId);
+            if ($postType === 'assistant_memory') {
                 Llm\SystemPrompt::bustCache();
+            } elseif ($postType === 'assistant_skill') {
+                self::bustSkillsCache();
             }
         });
 
@@ -245,8 +260,19 @@ class Plugin
             'show_in_rest' => true,
             'rest_base' => 'assistant-memory',
             'supports' => ['title', 'editor', 'revisions'],
-            'capability_type' => 'post',
-            'map_meta_cap' => true,
+            // Memory entries are injected into the site-wide system prompt for
+            // every conversation, so restrict REST/CPT mutations to admins.
+            'capabilities' => [
+                'edit_post' => 'manage_options',
+                'read_post' => 'edit_posts',
+                'delete_post' => 'manage_options',
+                'edit_posts' => 'manage_options',
+                'edit_others_posts' => 'manage_options',
+                'publish_posts' => 'manage_options',
+                'read_private_posts' => 'manage_options',
+                'create_posts' => 'manage_options',
+            ],
+            'map_meta_cap' => false,
             'has_archive' => false,
             'rewrite' => false,
         ]);
@@ -256,8 +282,9 @@ class Plugin
         // when updating via Composer — and the version gate makes it cheap.
         Bridge\DefaultSkills::maybeInstall();
 
-        // Migrate the audit-log schema (e.g. the undo_state column) on
-        // Composer upgrades where activation hooks don't fire. Version-gated.
+        // Migrate storage schemas on Composer upgrades where activation hooks
+        // don't fire. Version-gated so it's a single option read on steady state.
+        Storage\ConversationStore::maybeUpgrade();
         Storage\AuditLog::maybeUpgrade();
     }
 
@@ -266,6 +293,37 @@ class Plugin
         if (! empty($_GET['gds_assistant'])) {
             update_post_meta($attachment->ID, '_gds_assistant_upload', '1');
         }
+    }
+
+    /**
+     * Enqueue Gutenberg-only integrations (block toolbar actions & write-at-cursor)
+     * exclusively inside the block editor so non-editor admin pages never pull in
+     * wp-block-editor / wp-editor bundles.
+     */
+    public function enqueueBlockEditorAssets(): void
+    {
+        $capability = apply_filters('gds-assistant/capability', 'edit_posts');
+        if (! current_user_can($capability)) {
+            return;
+        }
+
+        if (! Llm\AiSupport::isEnabled() || ! Llm\ProviderRegistry::hasAnyProvider()) {
+            return;
+        }
+
+        $assetFile = $this->path.'/build/editor-integration.asset.php';
+        if (! file_exists($assetFile)) {
+            return;
+        }
+
+        $asset = require $assetFile;
+        wp_enqueue_script(
+            'gds-assistant-editor-integration',
+            $this->url.'/build/editor-integration.js',
+            $asset['dependencies'],
+            $asset['version'],
+            true,
+        );
     }
 
     public function enqueueSkillEditorAssets(): void
@@ -326,9 +384,106 @@ class Plugin
         }
     }
 
+    /**
+     * Security guard on `save_post_assistant_skill`:
+     *  - If a non-admin saves a skill, strip any `_assistant_schedule` and hash
+     *    so Editors/Authors cannot tamper with an already-scheduled Admin skill.
+     *  - If an admin saves a scheduled skill, record the SHA-256 content hash
+     *    that SkillScheduler verifies before executing unattended.
+     *  - Bust the published skills transient cache.
+     */
+    public function guardAndBustSkill(int $postId, \WP_Post $post): void
+    {
+        if (wp_is_post_autosave($postId) || wp_is_post_revision($postId)) {
+            return;
+        }
+
+        self::bustSkillsCache();
+
+        if (! current_user_can('manage_options')) {
+            delete_post_meta($postId, '_assistant_schedule');
+            delete_post_meta($postId, Cron\SkillScheduler::SCHEDULE_HASH_META);
+
+            return;
+        }
+
+        $schedule = (string) get_post_meta($postId, '_assistant_schedule', true);
+        if ($schedule !== '') {
+            update_post_meta(
+                $postId,
+                Cron\SkillScheduler::SCHEDULE_HASH_META,
+                Cron\SkillScheduler::computeContentHash($post->post_content),
+            );
+        } else {
+            delete_post_meta($postId, Cron\SkillScheduler::SCHEDULE_HASH_META);
+        }
+    }
+
+    /**
+     * Keep `_assistant_schedule_hash` in sync when `_assistant_schedule` is
+     * modified via REST/meta APIs (which run after `save_post`), and bust the
+     * published skills cache when `_assistant_model` changes.
+     */
+    public function onSkillMetaChanged(mixed $metaId, int $postId, string $metaKey, mixed $metaValue): void
+    {
+        if (get_post_type($postId) !== 'assistant_skill') {
+            return;
+        }
+
+        if ($metaKey === '_assistant_model') {
+            self::bustSkillsCache();
+
+            return;
+        }
+
+        if ($metaKey !== '_assistant_schedule') {
+            return;
+        }
+
+        if (! current_user_can('manage_options')) {
+            if ($metaValue !== '') {
+                delete_post_meta($postId, '_assistant_schedule');
+            }
+            delete_post_meta($postId, Cron\SkillScheduler::SCHEDULE_HASH_META);
+
+            return;
+        }
+
+        $schedule = (string) get_post_meta($postId, '_assistant_schedule', true);
+        if ($schedule !== '') {
+            $post = get_post($postId);
+            if ($post) {
+                update_post_meta(
+                    $postId,
+                    Cron\SkillScheduler::SCHEDULE_HASH_META,
+                    Cron\SkillScheduler::computeContentHash($post->post_content),
+                );
+            }
+        } else {
+            delete_post_meta($postId, Cron\SkillScheduler::SCHEDULE_HASH_META);
+        }
+    }
+
+    public function maybeBustSkillsCache(int $postId): void
+    {
+        if (get_post_type($postId) === 'assistant_skill') {
+            self::bustSkillsCache();
+        }
+    }
+
+    public static function bustSkillsCache(): void
+    {
+        delete_transient(self::SKILLS_CACHE_TRANSIENT);
+    }
+
     /** @return array<int, array<string, mixed>> */
     private function getPublishedSkills(): array
     {
+        $cached = get_transient(self::SKILLS_CACHE_TRANSIENT);
+        if (is_array($cached)) {
+            return $cached;
+        }
+
         $posts = get_posts([
             'post_type' => 'assistant_skill',
             'post_status' => 'publish',
@@ -337,7 +492,7 @@ class Plugin
             'order' => 'ASC',
         ]);
 
-        return array_map(fn ($post) => [
+        $skills = array_map(fn ($post) => [
             'id' => $post->ID,
             'slug' => $post->post_name,
             'title' => $post->post_title,
@@ -345,6 +500,10 @@ class Plugin
             'prompt' => $post->post_content,
             'model' => get_post_meta($post->ID, '_assistant_model', true) ?: '',
         ], $posts);
+
+        set_transient(self::SKILLS_CACHE_TRANSIENT, $skills, HOUR_IN_SECONDS);
+
+        return $skills;
     }
 
     public function runCleanup(): void

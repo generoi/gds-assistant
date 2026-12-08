@@ -161,7 +161,8 @@ export function cleanForSpeech(text: unknown): string {
     .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
     .replace(/^#+\s+/gm, "")
     .replace(/(\*\*|__)(.+?)\1/g, "$2")
-    .replace(/(\*|_)(.+?)\1/g, "$2")
+    .replace(/\*([^*\n]+)\*/g, "$1")
+    .replace(/(^|[^\w])_([^_\n]+)_(?=$|[^\w])/g, "$1$2")
     .replace(/~~(.+?)~~/g, "$1")
     .replace(/^\s*[-*+]\s+/gm, "")
     .replace(/^\s*\d+\.\s+/gm, "")
@@ -252,6 +253,10 @@ function pickVoice(
 // on and off as each sentence finishes.
 let outstandingUtterances = 0;
 let sessionActive = false;
+// Monotonic generation bumped by cancelTts() so any in-flight voicesReady()
+// or setTimeout() callback from an earlier speak() / speakAppend() becomes a
+// no-op instead of speaking after the user hit Stop.
+let ttsGeneration = 0;
 
 function markUtteranceStart(): void {
   if (!sessionActive) {
@@ -306,7 +311,13 @@ export function speakAppend(text: string, lang?: string): void {
     return;
   }
   const chunks = chunkForUtterance(clean, 220);
-  voicesReady().then(() => queueUtterances(chunks, lang));
+  const gen = ttsGeneration;
+  voicesReady().then(() => {
+    if (gen !== ttsGeneration) {
+      return;
+    }
+    queueUtterances(chunks, lang);
+  });
 }
 
 /**
@@ -331,12 +342,21 @@ export function speak(text: string, lang?: string): void {
   // speak past the next tick when there's anything to cancel, and gate on
   // voices having loaded so the first utterance after page load isn't a
   // no-op (Chrome returns [] from getVoices() until `voiceschanged` fires).
-  const launch = (): void => queueUtterances(chunks, lang);
   const needCancel = synth.speaking || synth.pending;
   if (needCancel) {
     cancelTts();
   }
+  const gen = ttsGeneration;
+  const launch = (): void => {
+    if (gen !== ttsGeneration) {
+      return;
+    }
+    queueUtterances(chunks, lang);
+  };
   voicesReady().then(() => {
+    if (gen !== ttsGeneration) {
+      return;
+    }
     if (needCancel) {
       setTimeout(launch, 50);
     } else {
@@ -346,6 +366,7 @@ export function speak(text: string, lang?: string): void {
 }
 
 export function cancelTts(): void {
+  ttsGeneration += 1;
   if (!ttsSupported()) {
     return;
   }

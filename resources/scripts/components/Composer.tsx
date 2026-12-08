@@ -254,21 +254,24 @@ export function Composer(): JSX.Element {
   const [isRunning, setIsRunning] = useState(false);
   const [wasStopped, setWasStopped] = useState(false);
   const [slashQuery, setSlashQuery] = useState<string | null>(null);
-  // Whether the composer has any text — drives the Send button reveal.
+  // Whether the composer has any text or attachments — drives the Send button reveal.
   const [hasText, setHasText] = useState(false);
+  const [hasAttachments, setHasAttachments] = useState(false);
   const inputRef = useRef<HTMLTextAreaElement | null>(null);
 
   useEffect(() => {
     return threadRuntime.subscribe(() => {
-      const running = threadRuntime.getState().isRunning;
-      setIsRunning(running);
-      if (!running && wasStopped) {
-        const timer = setTimeout(() => setWasStopped(false), 2000);
-        return () => clearTimeout(timer);
-      }
-      return undefined;
+      setIsRunning(threadRuntime.getState().isRunning);
     });
-  }, [threadRuntime, wasStopped]);
+  }, [threadRuntime]);
+
+  useEffect(() => {
+    if (!isRunning && wasStopped) {
+      const timer = setTimeout(() => setWasStopped(false), 2000);
+      return () => clearTimeout(timer);
+    }
+    return undefined;
+  }, [isRunning, wasStopped]);
 
   // Persist the composer draft across full-page wp-admin navigations: restore
   // a saved draft on mount, then mirror every composer change to localStorage.
@@ -287,10 +290,16 @@ export function Composer(): JSX.Element {
     } catch {
       // Ignore storage failures (private mode, quota).
     }
-    setHasText(!!(composer.getState().text || "").trim());
-    return composer.subscribe(() => {
-      const text = composer.getState().text || "";
+    const syncComposerState = (): void => {
+      const state = composer.getState();
+      const text = state.text || "";
       setHasText(!!text.trim());
+      setHasAttachments((state.attachments?.length || 0) > 0);
+    };
+    syncComposerState();
+    return composer.subscribe(() => {
+      syncComposerState();
+      const text = composer.getState().text || "";
       try {
         if (text) {
           localStorage.setItem("gds-assistant-draft", text);
@@ -326,6 +335,7 @@ export function Composer(): JSX.Element {
   const handleSkillSelect = useCallback(
     (skill: SkillWithMaybeModel) => {
       setSlashQuery(null);
+      threadRuntime.composer?.setText?.("");
       if (skill.model) {
         setModel(skill.model);
       }
@@ -380,7 +390,7 @@ export function Composer(): JSX.Element {
         onChange={handleInputChange}
       />
       <MicButton />
-      {renderActionButton(isRunning, hasText, handleCancel)}
+      {renderActionButton(isRunning, hasText || hasAttachments, handleCancel)}
       {wasStopped && !isRunning && (
         <span className="gds-assistant__stopped">Stopped</span>
       )}

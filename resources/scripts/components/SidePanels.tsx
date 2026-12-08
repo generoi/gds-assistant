@@ -25,6 +25,7 @@ import { useCallback, useEffect, useState } from "@wordpress/element";
 import {
   getMaxTokens,
   getModel,
+  onModelChange,
   onRunStatus,
   onUsageUpdate,
   setMaxTokens,
@@ -194,7 +195,15 @@ function formatCost(dollars: number): string {
  * @param dateStr
  */
 function relativeTime(dateStr: string): string {
-  const date = new Date(dateStr + "Z");
+  const normalized = dateStr.includes("T")
+    ? dateStr
+    : dateStr.replace(" ", "T");
+  const date = new Date(
+    /(?:Z|[+-]\d{2}:?\d{2})$/.test(normalized) ? normalized : normalized + "Z",
+  );
+  if (Number.isNaN(date.getTime())) {
+    return "";
+  }
   const now = new Date();
   const diffMs = now.getTime() - date.getTime();
   const diffMin = Math.floor(diffMs / 60000);
@@ -415,6 +424,11 @@ export function ModelSelector(): JSX.Element {
     () => getModel() || getDefaultModelKey(),
   );
   const config = getModelConfig();
+
+  useEffect(
+    () => onModelChange((next) => setModelState(next || getDefaultModelKey())),
+    [],
+  );
 
   const handleChange = useCallback(
     (e: React.ChangeEvent<HTMLSelectElement>) => {

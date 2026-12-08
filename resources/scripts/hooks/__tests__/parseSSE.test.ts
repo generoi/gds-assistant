@@ -177,4 +177,30 @@ describe("parseSSE", () => {
     expect(events).toHaveLength(1);
     expect((events[0]!.data as { text: string }).text).toBe("after");
   });
+
+  test("handles CRLF line endings and optional space after colon", async () => {
+    const events = await collect(
+      parseSSE(
+        streamFromChunks([
+          'event:text_delta\r\ndata:{"text":"compact"}\r\n\r\n',
+          'event: text_delta\r\ndata: {"text":"spaced"}\r\n\r\n',
+        ]),
+      ),
+    );
+    expect(events).toEqual([
+      { type: "text_delta", data: { text: "compact" } },
+      { type: "text_delta", data: { text: "spaced" } },
+    ]);
+  });
+
+  test("flushes a final event even when the stream closes without a trailing newline", async () => {
+    const events = await collect(
+      parseSSE(
+        streamFromChunks(['event: message_stop\ndata: {"reason":"end_turn"}']),
+      ),
+    );
+    expect(events).toEqual([
+      { type: "message_stop", data: { reason: "end_turn" } },
+    ]);
+  });
 });

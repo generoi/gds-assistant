@@ -13,7 +13,13 @@
  * receive it via props.
  */
 
-import { Fragment, useContext, useMemo, useState } from "@wordpress/element";
+import {
+  Fragment,
+  memo,
+  useContext,
+  useMemo,
+  useState,
+} from "@wordpress/element";
 
 import {
   collapseUnchanged,
@@ -256,7 +262,7 @@ export interface ToolCallFallbackProps {
   isError?: boolean;
 }
 
-export function ToolCallFallback({
+export const ToolCallFallback = memo(function ToolCallFallback({
   toolCallId,
   toolName,
   args,
@@ -275,6 +281,10 @@ export function ToolCallFallback({
   const undo = toolCallId ? undoableActions?.[toolCallId] : null;
   const isRetrying = !!(toolCallId && retryingIds?.has(toolCallId));
   const warnings = toolWarnings(result);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  // Auto-expand pending approval cards so full arguments are visible before
+  // approval; lazy-stringify args/results only when expanded.
+  const isOpen = !!diff || needsApproval || detailsOpen;
 
   return (
     <div
@@ -282,7 +292,10 @@ export function ToolCallFallback({
         isError ? "gds-assistant__tool-call--error" : ""
       } ${needsApproval ? "gds-assistant__tool-call--approval" : ""}`}
     >
-      <details open={!!diff || undefined}>
+      <details
+        open={isOpen}
+        onToggle={(e) => setDetailsOpen((e.target as HTMLDetailsElement).open)}
+      >
         <summary className="gds-assistant__tool-call-summary">
           <span className="gds-assistant__tool-call-name">{toolName}</span>
           {argsHint && (
@@ -359,32 +372,31 @@ export function ToolCallFallback({
               </button>
             ))}
         </summary>
-        {warnings.length > 0 && (
+        {isOpen && warnings.length > 0 && (
           <div className="gds-assistant__tool-call-warnings">
             {warnings.map((w, i) => (
               <div key={i}>⚠ {w}</div>
             ))}
           </div>
         )}
-        {diff && <DiffViewer diff={diff} />}
-        {/* Args + raw JSON result are redundant once the diff is rendered —
-            the diff already shows the same information in a much more
-            readable form. */}
-        {!diff && args && Object.keys(args).length > 0 && (
+        {isOpen && diff && <DiffViewer diff={diff} />}
+        {/* Lazy-render pretty JSON only when expanded so collapsed large tool
+            calls never burn CPU on JSON.stringify during streaming. */}
+        {isOpen && !diff && args && Object.keys(args).length > 0 && (
           <pre className="gds-assistant__tool-call-args">
             {JSON.stringify(args, null, 2)}
           </pre>
         )}
-        {!needsApproval && result !== undefined && !diff && (
+        {isOpen && !needsApproval && result !== undefined && !diff && (
           <pre className="gds-assistant__tool-call-result">
             {typeof result === "string"
               ? result
               : JSON.stringify(result, null, 2)}
           </pre>
         )}
-        {undo?.undone && undo.caveats?.length && undo.caveats.length > 0 && (
+        {undo?.undone && (undo.caveats?.length ?? 0) > 0 && (
           <div className="gds-assistant__tool-undo-caveats">
-            {undo.caveats.map((c, i) => (
+            {undo.caveats!.map((c, i) => (
               <div key={i}>⚠ {c}</div>
             ))}
           </div>
@@ -397,7 +409,7 @@ export function ToolCallFallback({
       </details>
     </div>
   );
-}
+});
 
 // ── Tool-call grouping (#35) ────────────────────────────────
 
@@ -433,10 +445,10 @@ export interface ToolCallGroupProps {
  * @param root0.group
  */
 export function ToolCallGroup({ group }: ToolCallGroupProps): JSX.Element {
-  // Default collapsed so a 12-row run reads as one line until the user asks.
-  // Local state — assistant-ui re-mounts content on certain stream events,
-  // but the group fingerprint stays stable across those.
-  const [open, setOpen] = useState(false);
+  // Never collapse pending-approval calls so every destructive action's
+  // arguments stay visible before the user clicks Approve.
+  const isPendingApproval = group.status === "pending-approval";
+  const [open, setOpen] = useState(isPendingApproval);
   const statusLabel = STATUS_LABEL[group.status];
   const statusClass = STATUS_CLASS[group.status];
   const count = group.calls.length;
@@ -446,7 +458,7 @@ export function ToolCallGroup({ group }: ToolCallGroupProps): JSX.Element {
       className={`gds-assistant__tool-call-group gds-assistant__tool-call-group--${group.status}`}
     >
       <details
-        open={open}
+        open={isPendingApproval || open}
         onToggle={(e) => setOpen((e.target as HTMLDetailsElement).open)}
       >
         <summary className="gds-assistant__tool-call-group-summary">

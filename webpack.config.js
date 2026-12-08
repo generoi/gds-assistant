@@ -74,6 +74,10 @@ export default {
   },
   entry: {
     'admin-chat': path.resolve(__dirname, 'resources/scripts/admin-chat.tsx'),
+    'editor-integration': path.resolve(
+      __dirname,
+      'resources/scripts/editor-integration.ts',
+    ),
     'admin-settings': path.resolve(
       __dirname,
       'resources/scripts/admin-settings.tsx',

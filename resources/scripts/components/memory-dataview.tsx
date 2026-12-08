@@ -99,7 +99,6 @@ export function MemoryDataView(): JSX.Element {
     order: view.sort?.direction || "desc",
     search: view.search || undefined,
     context: "edit",
-    _embed: true,
     _refresh: refreshKey,
   };
 
@@ -108,6 +107,18 @@ export function MemoryDataView(): JSX.Element {
     "assistant_memory",
     queryArgs,
   );
+
+  const rawRecords = (records as MemoryRecord[] | undefined) || [];
+  const sourceFilter = view.filters?.find((f) => f.field === "source");
+  const sourceValues = Array.isArray(sourceFilter?.value)
+    ? (sourceFilter.value as string[])
+    : [];
+  const hasSourceFilter = sourceValues.length > 0;
+  const filteredRecords = hasSourceFilter
+    ? rawRecords.filter((item) =>
+        sourceValues.includes(item.meta?._memory_source || "manual"),
+      )
+    : rawRecords;
 
   const handleDelete = useCallback(async (items: MemoryRecord[]) => {
     for (const item of items) {
@@ -151,13 +162,15 @@ export function MemoryDataView(): JSX.Element {
         </Button>
       </div>
       <DataViews
-        data={(records as MemoryRecord[] | undefined) || []}
+        data={filteredRecords}
         fields={FIELDS}
         view={view}
         onChangeView={setView}
         paginationInfo={{
-          totalItems: totalItems || 0,
-          totalPages: totalPages || 1,
+          totalItems: hasSourceFilter
+            ? filteredRecords.length
+            : totalItems || 0,
+          totalPages: hasSourceFilter ? 1 : totalPages || 1,
         }}
         isLoading={isResolving}
         actions={actions}

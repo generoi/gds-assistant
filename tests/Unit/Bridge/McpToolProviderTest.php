@@ -3,6 +3,7 @@
 namespace GeneroWP\Assistant\Tests\Unit\Bridge;
 
 use GeneroWP\Assistant\Bridge\McpToolProvider;
+use GeneroWP\Assistant\Mcp\McpServerConfig;
 use GeneroWP\Assistant\Mcp\ServerRegistry;
 use GeneroWP\Assistant\Tests\TestCase;
 
@@ -100,5 +101,34 @@ class McpToolProviderTest extends TestCase
         $servers = ServerRegistry::all();
         $this->assertArrayNotHasKey('has-dashes', $servers);
         $this->assertArrayHasKey('valid_name', $servers);
+    }
+
+    public function test_decorate_description_maps_annotations(): void
+    {
+        $method = new \ReflectionMethod(McpToolProvider::class, 'decorateDescription');
+        $method->setAccessible(true);
+
+        $server = new McpServerConfig('asana', 'https://mcp.asana.com/mcp', label: 'Asana');
+
+        $destructive = $method->invoke(null, $server, [
+            'description' => 'Delete a task',
+            'annotations' => ['destructiveHint' => true],
+        ]);
+        $this->assertStringStartsWith('[DESTRUCTIVE] [Asana] ', $destructive);
+
+        $readOnly = $method->invoke(null, $server, [
+            'description' => 'Get a task',
+            'annotations' => ['readOnlyHint' => true],
+        ]);
+        $this->assertStringStartsWith('[READ-ONLY] [Asana] ', $readOnly);
+    }
+
+    public function test_server_config_rejects_unsafe_urls(): void
+    {
+        $this->assertFalse(McpServerConfig::isValidEndpointUrl('javascript:alert(1)', false));
+        $this->assertFalse(McpServerConfig::isValidEndpointUrl('http://evil.example/mcp', false));
+        $this->assertFalse(McpServerConfig::isValidEndpointUrl('https://169.254.169.254/latest/meta-data/', false));
+        $this->assertTrue(McpServerConfig::isValidEndpointUrl('http://localhost:3000/mcp', false));
+        $this->assertTrue(McpServerConfig::isValidEndpointUrl('https://mcp.asana.com/mcp', false));
     }
 }

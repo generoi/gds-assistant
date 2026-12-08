@@ -179,6 +179,58 @@ class AnthropicProviderTest extends TestCase
 
         // Input should be stdClass (not null or empty array)
         $this->assertInstanceOf(\stdClass::class, $contentBlocks[0]['input']);
+        $this->assertArrayNotHasKey('_malformed_json', $contentBlocks[0]);
+    }
+
+    public function test_malformed_tool_json_is_flagged(): void
+    {
+        $contentBlocks = [];
+        $currentIndex = -1;
+        $inputJsonBuffer = '{"id": 123, "truncated';
+        $onEvent = fn () => null;
+
+        $this->processEvent->invokeArgs($this->provider, [
+            ['type' => 'content_block_start', 'index' => 0, 'content_block' => ['type' => 'tool_use', 'id' => 'toolu_bad', 'name' => 'gds__content-delete']],
+            &$contentBlocks, &$currentIndex, &$inputJsonBuffer, $onEvent,
+        ]);
+        $inputJsonBuffer = '{"id": 123, "truncated';
+        $this->processEvent->invokeArgs($this->provider, [
+            ['type' => 'content_block_stop', 'index' => 0],
+            &$contentBlocks, &$currentIndex, &$inputJsonBuffer, $onEvent,
+        ]);
+
+        $this->assertArrayHasKey('_malformed_json', $contentBlocks[0]);
+    }
+
+    public function test_merges_message_start_usage_when_delta_omits_input_tokens(): void
+    {
+        $contentBlocks = [];
+        $currentIndex = -1;
+        $inputJsonBuffer = '';
+        $startUsage = [];
+        $callbacks = [];
+        $onEvent = function (string $type, array $data) use (&$callbacks) {
+            $callbacks[] = [$type, $data];
+        };
+
+        $this->processEvent->invokeArgs($this->provider, [
+            ['type' => 'message_start', 'message' => ['usage' => [
+                'input_tokens' => 40,
+                'cache_read_input_tokens' => 1000,
+                'cache_creation_input_tokens' => 200,
+            ]]],
+            &$contentBlocks, &$currentIndex, &$inputJsonBuffer, $onEvent, &$startUsage,
+        ]);
+        $this->processEvent->invokeArgs($this->provider, [
+            ['type' => 'message_delta', 'usage' => ['output_tokens' => 75]],
+            &$contentBlocks, &$currentIndex, &$inputJsonBuffer, $onEvent, &$startUsage,
+        ]);
+
+        $this->assertCount(1, $callbacks);
+        $this->assertSame(1240, $callbacks[0][1]['input_tokens']);
+        $this->assertSame(75, $callbacks[0][1]['output_tokens']);
+        $this->assertSame(1000, $callbacks[0][1]['cache_read_tokens']);
+        $this->assertSame(200, $callbacks[0][1]['cache_write_tokens']);
     }
 
     public function test_ping_events_are_ignored(): void
@@ -284,6 +336,7 @@ class AnthropicProviderTest extends TestCase
         $contentBlocks = [];
         $currentIndex = -1;
         $inputJsonBuffer = '';
+        $startUsage = [];
         $callbacks = [];
 
         $onEvent = function (string $type, array $data) use (&$callbacks) {
@@ -310,7 +363,7 @@ class AnthropicProviderTest extends TestCase
 
             $this->processEvent->invokeArgs(
                 $this->provider,
-                [$event, &$contentBlocks, &$currentIndex, &$inputJsonBuffer, $onEvent],
+                [$event, &$contentBlocks, &$currentIndex, &$inputJsonBuffer, $onEvent, &$startUsage],
             );
         }
 

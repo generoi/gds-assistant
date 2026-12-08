@@ -18,15 +18,17 @@ export interface Skill {
   title: string;
   description: string;
   prompt: string;
+  model?: string;
 }
 
 /** Raw skill row as returned by the REST API; trimmed by {@link getSkillsFresh}. */
 interface RestSkillRow {
   id: number;
   slug: string;
-  title?: { rendered?: string } | string;
-  excerpt?: { rendered?: string };
+  title?: { raw?: string; rendered?: string } | string;
+  excerpt?: { raw?: string; rendered?: string };
   content?: { raw?: string; rendered?: string };
+  meta?: { _assistant_model?: string };
 }
 
 let skillsCache: Skill[] = window.gdsAssistant?.skills || [];
@@ -61,13 +63,20 @@ export async function getSkillsFresh(): Promise<Skill[]> {
       skillsCache = posts.map((p) => ({
         id: p.id,
         slug: p.slug,
-        title: typeof p.title === "string" ? p.title : p.title?.rendered || "",
-        description: p.excerpt?.rendered?.replace(/<[^>]*>/g, "").trim() || "",
+        title:
+          typeof p.title === "string"
+            ? p.title
+            : p.title?.raw || p.title?.rendered || "",
+        description:
+          p.excerpt?.raw ||
+          p.excerpt?.rendered?.replace(/<[^>]*>/g, "").trim() ||
+          "",
         // Use raw content (preserves markdown/formatting) when available
         prompt:
           p.content?.raw ||
           p.content?.rendered?.replace(/<[^>]*>/g, "").trim() ||
           "",
+        model: p.meta?._assistant_model || "",
       }));
       skillsFetchedAt = now;
     }

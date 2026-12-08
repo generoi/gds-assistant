@@ -40,7 +40,15 @@ function timeAgo(dateStr: string | undefined): string {
   if (!dateStr) {
     return "—";
   }
-  const date = new Date(dateStr + "Z");
+  const normalized = dateStr.includes("T")
+    ? dateStr
+    : dateStr.replace(" ", "T");
+  const date = new Date(
+    /(?:Z|[+-]\d{2}:?\d{2})$/.test(normalized) ? normalized : normalized + "Z",
+  );
+  if (Number.isNaN(date.getTime())) {
+    return "—";
+  }
   const now = new Date();
   const diffMin = Math.floor((now.getTime() - date.getTime()) / 60000);
   if (diffMin < 1) {
@@ -164,7 +172,6 @@ const DEFAULT_VIEW: View = {
 export function ConversationsDataView(): JSX.Element {
   const [view, setView] = useState<View>(DEFAULT_VIEW);
   const [data, setData] = useState<ConversationRow[]>([]);
-  const [total, setTotal] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
 
   const fetchData = useCallback(async () => {
@@ -176,7 +183,6 @@ export function ConversationsDataView(): JSX.Element {
       })) as Response;
       const items = (await response.json()) as ConversationRow[];
       setData(items);
-      setTotal(items.length);
     } catch {
       setData([]);
     }
@@ -260,8 +266,18 @@ export function ConversationsDataView(): JSX.Element {
     },
   ];
 
-  // Client-side sorting and pagination since API returns all
-  const sorted = [...data].sort((a, b) => {
+  // Client-side search, sorting and pagination since API returns all
+  const query = (view.search || "").trim().toLowerCase();
+  const filtered = query
+    ? data.filter(
+        (item) =>
+          (item.title || "").toLowerCase().includes(query) ||
+          (item.user_name || "").toLowerCase().includes(query) ||
+          (item.model || "").toLowerCase().includes(query),
+      )
+    : data;
+
+  const sorted = [...filtered].sort((a, b) => {
     const field = (view.sort?.field as keyof ConversationRow) || "updated_at";
     const dir = view.sort?.direction === "asc" ? 1 : -1;
     const aVal = (a[field] as unknown as string) || "";
@@ -275,9 +291,12 @@ export function ConversationsDataView(): JSX.Element {
     return 0;
   });
 
-  const start = ((view.page || 1) - 1) * (view.perPage || 25);
-  const paged = sorted.slice(start, start + (view.perPage || 25));
-  const totalPages = Math.ceil(total / (view.perPage || 25));
+  const perPage = view.perPage || 25;
+  const filteredTotal = sorted.length;
+  const totalPages = Math.max(1, Math.ceil(filteredTotal / perPage));
+  const safePage = Math.min(view.page || 1, totalPages);
+  const start = (safePage - 1) * perPage;
+  const paged = sorted.slice(start, start + perPage);
 
   return (
     <DataViews
@@ -285,7 +304,7 @@ export function ConversationsDataView(): JSX.Element {
       fields={FIELDS}
       view={view}
       onChangeView={setView}
-      paginationInfo={{ totalItems: total, totalPages }}
+      paginationInfo={{ totalItems: filteredTotal, totalPages }}
       isLoading={isLoading}
       actions={actions}
       getItemId={(item) => item.uuid}

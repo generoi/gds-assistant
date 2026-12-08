@@ -103,6 +103,18 @@ export function ReadAloudController(): null {
     // messages on mount doesn't help because the runtime loads them
     // asynchronously *after* the controller has subscribed.
     let armed = false;
+    let lastFirstId: string | null = null;
+    let lastMsgCount = 0;
+    let activeTailKey: string | null = null;
+    let activeTailText = "";
+
+    const resetSession = (): void => {
+      armed = false;
+      progress.clear();
+      activeTailKey = null;
+      activeTailText = "";
+      cancelTts();
+    };
 
     const tick = (): void => {
       const state = threadRuntime.getState?.();
@@ -111,11 +123,34 @@ export function ReadAloudController(): null {
       }
       const running = !!state.isRunning;
       const messages = state.messages || [];
+      const firstId = messages[0]?.id ?? null;
+
+      // Detect conversation switch / reset ("New chat" or loading history):
+      // empty thread, or root message id changed / list shrank while idle.
+      if (
+        messages.length === 0 ||
+        (!running &&
+          !wasRunning &&
+          ((lastFirstId !== null && firstId !== lastFirstId) ||
+            messages.length < lastMsgCount))
+      ) {
+        if (armed) {
+          resetSession();
+        }
+        lastFirstId = firstId;
+        lastMsgCount = messages.length;
+        wasRunning = running;
+        return;
+      }
+      lastFirstId = firstId;
+      lastMsgCount = messages.length;
 
       // A false → true transition is the user-initiated signal that turns on
       // narration. Until then we silently track state and never speak.
       if (running && !wasRunning) {
         armed = true;
+        activeTailKey = null;
+        activeTailText = "";
         cancelTts();
       }
 
@@ -138,8 +173,19 @@ export function ReadAloudController(): null {
       const tailIdx = messages.length - 1;
       const key = tail.id || `idx:${tailIdx}`;
       const text = extractAssistantText(tail);
+      const lang = readVoiceLang();
+
+      // Multi-turn response: when a new assistant message appears while still
+      // running (e.g., after a tool call), flush any unspoken trailing text
+      // from the previous assistant message before narrating the new one.
+      if (activeTailKey && activeTailKey !== key && activeTailText) {
+        speakUpTo(activeTailKey, activeTailText, lang, true);
+      }
+      activeTailKey = key;
+      activeTailText = text;
+
       if (text) {
-        speakUpTo(key, text, readVoiceLang(), !running);
+        speakUpTo(key, text, lang, !running);
       }
 
       wasRunning = running;

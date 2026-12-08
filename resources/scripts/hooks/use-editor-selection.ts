@@ -51,6 +51,8 @@ function sameSelection(
   return false;
 }
 
+const SELECTION_DEBOUNCE_MS = 120;
+
 export function useEditorSelection(): SelectionContext | null {
   const [selection, setSelection] = useState<SelectionContext | null>(() =>
     getCurrentSelectionContext(),
@@ -68,16 +70,30 @@ export function useEditorSelection(): SelectionContext | null {
     }
 
     let prev = getCurrentSelectionContext();
+    let timer: ReturnType<typeof setTimeout> | null = null;
     setSelection(prev);
 
-    const unsub = data.subscribe(() => {
+    const flush = (): void => {
+      timer = null;
       const next = getCurrentSelectionContext();
       if (!sameSelection(prev, next)) {
         prev = next;
         setSelection(next);
       }
+    };
+
+    const unsub = data.subscribe(() => {
+      if (timer) {
+        clearTimeout(timer);
+      }
+      timer = setTimeout(flush, SELECTION_DEBOUNCE_MS);
     });
-    return unsub;
+    return () => {
+      if (timer) {
+        clearTimeout(timer);
+      }
+      unsub();
+    };
   }, []);
 
   return selection;

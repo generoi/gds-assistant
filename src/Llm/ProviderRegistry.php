@@ -33,6 +33,9 @@ class ProviderRegistry
 
     private static bool $registered = false;
 
+    /** @var array<string, array{label: string, models: array<string, mixed>, default: string}>|null */
+    private static ?array $availableCache = null;
+
     /** @var array<string, string[]> */
     private const CORE_MODEL_PREFERENCES = [
         'wordpress:fast' => [
@@ -210,6 +213,13 @@ class ProviderRegistry
     public static function register(string $name, array $config): void
     {
         self::$providers[$name] = $config;
+        self::$availableCache = null;
+    }
+
+    /** Clear per-request memoized availability cache (used in tests or after key changes). */
+    public static function resetCache(): void
+    {
+        self::$availableCache = null;
     }
 
     /**
@@ -249,6 +259,10 @@ class ProviderRegistry
             return [];
         }
 
+        if (self::$availableCache !== null) {
+            return self::$availableCache;
+        }
+
         $available = [];
         foreach (self::$providers as $name => $config) {
             if (self::getApiKey($name)) {
@@ -256,7 +270,7 @@ class ProviderRegistry
             }
         }
 
-        return $available;
+        return self::$availableCache = $available;
     }
 
     /**

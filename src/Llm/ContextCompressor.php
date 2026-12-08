@@ -52,18 +52,42 @@ class ContextCompressor
      *
      * @param  array<int, array<string, mixed>>  $messages  Full conversation messages
      * @param  string  $existingSummary  Rolling summary from previous compressions
+     * @param  string|null  $cachedSummary  Level-3 summary cached within the current MessageLoop
+     * @param  int  $cachedCutoff  Original message index already covered by $cachedSummary
      */
-    public static function compress(array $messages, string $existingSummary = ''): CompressionResult
-    {
+    public static function compress(
+        array $messages,
+        string $existingSummary = '',
+        ?string $cachedSummary = null,
+        int $cachedCutoff = 0,
+    ): CompressionResult {
         $thresholdL2 = apply_filters('gds-assistant/compression_threshold', self::LEVEL2_THRESHOLD);
         $thresholdL3 = apply_filters('gds-assistant/summary_threshold', self::LEVEL3_THRESHOLD);
         $keepRecent = apply_filters('gds-assistant/keep_recent_messages', self::KEEP_RECENT);
 
-        $tokens = self::estimateTokens($messages);
+        $tokensBefore = self::estimateTokens($messages);
+
+        // Reuse an in-loop Level-3 summary when available so subsequent
+        // iterations don't fire a brand-new LLM summarization call every turn.
+        if ($cachedCutoff > 0 && $cachedSummary !== null && $cachedSummary !== '' && count($messages) > $cachedCutoff) {
+            $tail = array_slice($messages, $cachedCutoff);
+            $tail = self::truncateLargeToolResults($tail);
+            $reused = array_merge(self::buildSummaryPrefix($cachedSummary), $tail);
+            $reusedTokens = self::estimateTokens($reused);
+            if ($reusedTokens < $thresholdL3) {
+                return new CompressionResult(
+                    messages: $reused,
+                    summary: $cachedSummary,
+                    tokensBefore: $tokensBefore,
+                    tokensAfter: $reusedTokens,
+                    summarizedCutoff: $cachedCutoff,
+                );
+            }
+        }
 
         // Under threshold — no compression needed
-        if ($tokens < $thresholdL2) {
-            return new CompressionResult($messages, $existingSummary);
+        if ($tokensBefore < $thresholdL2) {
+            return new CompressionResult($messages, $existingSummary, $tokensBefore, $tokensBefore, 0);
         }
 
         // Level 1: Truncate large tool results with smart summaries
@@ -71,7 +95,7 @@ class ContextCompressor
         $tokens = self::estimateTokens($messages);
 
         if ($tokens < $thresholdL2) {
-            return new CompressionResult($messages, $existingSummary);
+            return new CompressionResult($messages, $existingSummary, $tokensBefore, $tokens, 0);
         }
 
         // Strip old images before further compression
@@ -82,11 +106,11 @@ class ContextCompressor
         $tokens = self::estimateTokens($messages);
 
         if ($tokens < $thresholdL3) {
-            return new CompressionResult($messages, $existingSummary);
+            return new CompressionResult($messages, $existingSummary, $tokensBefore, $tokens, 0);
         }
 
         // Level 3: Summarize old messages
-        return self::summarizeOldMessages($messages, $keepRecent, $existingSummary);
+        return self::summarizeOldMessages($messages, $keepRecent, $existingSummary, $tokensBefore, $tokens);
     }
 
     /**
@@ -269,13 +293,24 @@ class ContextCompressor
     /**
      * @param  array<int, array<string, mixed>>  $messages
      */
-    private static function summarizeOldMessages(array $messages, int $keepRecent, string $existingSummary): CompressionResult
-    {
+    private static function summarizeOldMessages(
+        array $messages,
+        int $keepRecent,
+        string $existingSummary,
+        int $tokensBefore = 0,
+        int $currentTokens = 0,
+    ): CompressionResult {
         $total = count($messages);
         $cutoff = max(0, $total - $keepRecent);
 
+        // Walk $cutoff to a safe boundary: a plain `user` message with NO
+        // `tool_result` blocks, so the summary [user, assistant] prefix is
+        // always followed by a user message and tool_use/tool_result pairs
+        // are never split across the cutoff.
+        $cutoff = self::findSafeSummaryCutoff($messages, $cutoff);
+
         if ($cutoff <= 1) {
-            return new CompressionResult($messages, $existingSummary);
+            return new CompressionResult($messages, $existingSummary, $tokensBefore, $currentTokens, 0);
         }
 
         $oldMessages = array_slice($messages, 0, $cutoff);
@@ -292,20 +327,88 @@ class ContextCompressor
             $summary = "## Previous context\n{$existingSummary}\n\n## This session\n{$summary}";
         }
 
-        $compressed = [];
-        $compressed[] = [
-            'role' => 'user',
-            'content' => "[Conversation history — older messages were compressed]\n\n{$summary}\n\n[End of summary. Recent messages follow. Call tools again if you need data from earlier.]",
-        ];
-        $compressed[] = [
-            'role' => 'assistant',
-            'content' => [['type' => 'text', 'text' => 'Understood, I have the conversation context.']],
-        ];
+        $merged = array_merge(self::buildSummaryPrefix($summary), $recentMessages);
 
         return new CompressionResult(
-            messages: array_merge($compressed, $recentMessages),
+            messages: $merged,
             summary: $summary,
+            tokensBefore: $tokensBefore,
+            tokensAfter: self::estimateTokens($merged),
+            summarizedCutoff: $cutoff,
         );
+    }
+
+    /**
+     * @return list<array<string, mixed>>
+     */
+    private static function buildSummaryPrefix(string $summary): array
+    {
+        return [
+            [
+                'role' => 'user',
+                'content' => "[Conversation history — older messages were compressed]\n\n{$summary}\n\n[End of summary. Recent messages follow. Call tools again if you need data from earlier.]",
+            ],
+            [
+                'role' => 'assistant',
+                'content' => [['type' => 'text', 'text' => 'Understood, I have the conversation context.']],
+            ],
+        ];
+    }
+
+    /**
+     * Find the nearest message index to $targetCutoff that starts on a plain
+     * `user` message (not an `assistant` message and not a `tool_result` user
+     * message). Prefers walking backward (preserving more recent context) and
+     * falls back to walking forward if needed. Returns 0 if no safe split exists.
+     *
+     * @param  array<int, array<string, mixed>>  $messages
+     */
+    private static function findSafeSummaryCutoff(array $messages, int $targetCutoff): int
+    {
+        $total = count($messages);
+        if ($targetCutoff <= 1 || $targetCutoff >= $total) {
+            return 0;
+        }
+
+        // Walk backward first to keep recent tool pairs intact.
+        for ($i = $targetCutoff; $i >= 2; $i--) {
+            if (self::isPlainUserMessage($messages[$i])) {
+                return $i;
+            }
+        }
+
+        // Otherwise walk forward to the next plain user message.
+        for ($i = $targetCutoff + 1; $i < $total; $i++) {
+            if (self::isPlainUserMessage($messages[$i])) {
+                return $i;
+            }
+        }
+
+        return 0;
+    }
+
+    /** @param array<string, mixed> $msg */
+    private static function isPlainUserMessage(array $msg): bool
+    {
+        if (($msg['role'] ?? '') !== 'user') {
+            return false;
+        }
+
+        $content = $msg['content'] ?? '';
+        if (is_string($content)) {
+            return true;
+        }
+        if (! is_array($content)) {
+            return false;
+        }
+
+        foreach ($content as $block) {
+            if (is_array($block) && ($block['type'] ?? '') === 'tool_result') {
+                return false;
+            }
+        }
+
+        return true;
     }
 
     // ── Smart tool result summaries ─────────────────────────────

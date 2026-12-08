@@ -117,4 +117,11 @@ class DestructiveGuardTest extends TestCase
         // special-cases it (deletes are trash-only now).
         $this->assertFalse(DestructiveGuard::requiresApproval(false, 'gds/content-delete', ['type' => 'posts', 'id' => 1, 'force' => true]));
     }
+
+    public function test_memory_forget_and_skills_mutations_require_approval(): void
+    {
+        $this->assertTrue(DestructiveGuard::requiresApproval(false, 'assistant/memory-forget', ['id' => 1]));
+        $this->assertTrue(DestructiveGuard::requiresApproval(false, 'assistant/skills-create', ['title' => 'x', 'prompt' => 'y']));
+        $this->assertTrue(DestructiveGuard::requiresApproval(false, 'assistant/skills-update', ['id' => 1, 'title' => 'x']));
+    }
 }

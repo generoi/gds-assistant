@@ -51,9 +51,8 @@ class OpenAiProviderTest extends TestCase
         $textDeltas = array_filter($events['callbacks'], fn ($e) => $e[0] === 'text_delta');
         $this->assertCount(2, $textDeltas);
 
-        // Note: OpenAI provider only emits message_stop when finish_reason=stop
-        // AND there are unflushed tool buffers. For pure text, no message_stop is emitted.
-        // The ChatEndpoint relies on the stream ending, not this event.
+        $stops = array_filter($events['callbacks'], fn ($e) => $e[0] === 'message_stop');
+        $this->assertCount(1, $stops);
 
         // Usage — includes cache fields (0 when no cache hit)
         $usageEvents = array_filter($events['callbacks'], fn ($e) => $e[0] === 'usage');
@@ -209,6 +208,51 @@ class OpenAiProviderTest extends TestCase
         $this->assertSame('tool', $result['role']);
         $this->assertSame('toolu_1', $result['tool_call_id']);
         $this->assertSame('{"found":true}', $result['content']);
+    }
+
+    public function test_convert_message_to_list_emits_all_parallel_tool_results(): void
+    {
+        $method = new ReflectionMethod(OpenAiCompatibleProvider::class, 'convertMessageToList');
+        $method->setAccessible(true);
+
+        $msg = [
+            'role' => 'user',
+            'content' => [
+                ['type' => 'tool_result', 'tool_use_id' => 'call_1', 'content' => '{"a":1}'],
+                ['type' => 'tool_result', 'tool_use_id' => 'call_2', 'content' => '{"b":2}'],
+            ],
+        ];
+
+        $result = $method->invoke(null, $msg);
+        $this->assertCount(2, $result);
+        $this->assertSame('call_1', $result[0]['tool_call_id']);
+        $this->assertSame('call_2', $result[1]['tool_call_id']);
+    }
+
+    public function test_malformed_tool_json_sets_error_flag(): void
+    {
+        $contentBlocks = [];
+        $currentIndex = -1;
+        $toolCallBuffers = [];
+
+        $this->processChunk->invokeArgs($this->provider, [
+            ['choices' => [['delta' => [
+                'tool_calls' => [[
+                    'index' => 0,
+                    'id' => 'call_bad',
+                    'type' => 'function',
+                    'function' => ['name' => 'gds__content-delete', 'arguments' => '{"id":'],
+                ]],
+            ], 'finish_reason' => null]]],
+            &$contentBlocks, &$currentIndex, &$toolCallBuffers, fn () => null,
+        ]);
+
+        $this->processChunk->invokeArgs($this->provider, [
+            ['choices' => [['delta' => [], 'finish_reason' => 'tool_calls']]],
+            &$contentBlocks, &$currentIndex, &$toolCallBuffers, fn () => null,
+        ]);
+
+        $this->assertArrayHasKey('_malformed_json', $contentBlocks[0]);
     }
 
     public function test_convert_message_with_image(): void

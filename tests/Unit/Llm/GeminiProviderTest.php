@@ -48,10 +48,12 @@ class GeminiProviderTest extends TestCase
         $textDeltas = array_filter($events['callbacks'], fn ($e) => $e[0] === 'text_delta');
         $this->assertGreaterThanOrEqual(2, count($textDeltas));
 
-        // Usage — includes cache fields
-        $usageEvents = array_filter($events['callbacks'], fn ($e) => $e[0] === 'usage');
-        $this->assertNotEmpty($usageEvents);
-        $usage = array_values($usageEvents)[0][1];
+        // Usage — emitted once with final cumulative counts (not summed per chunk)
+        $usageEvents = array_values(array_filter($events['callbacks'], fn ($e) => $e[0] === 'usage'));
+        $this->assertCount(1, $usageEvents);
+        $usage = $usageEvents[0][1];
+        $this->assertSame(50, $usage['input_tokens']);
+        $this->assertSame(15, $usage['output_tokens']);
         $this->assertArrayHasKey('cache_read_tokens', $usage);
         $this->assertArrayHasKey('cache_write_tokens', $usage);
         $this->assertSame(0, $usage['cache_write_tokens']);
@@ -186,21 +188,23 @@ class GeminiProviderTest extends TestCase
         $this->assertNotEmpty($textParts);
     }
 
-    public function test_convert_messages_url_image_derives_mime_from_extension(): void
+    public function test_convert_messages_url_image_derives_mime_via_finfo(): void
     {
-        // Real file with a .png extension. The mime type should be
-        // `image/png` (pathinfo picks up the extension).
-        $tmp = tempnam(sys_get_temp_dir(), 'gemini-test-').'.png';
-        // 1×1 transparent PNG (smallest valid PNG body).
-        file_put_contents($tmp, base64_decode(
+        $pngBytes = base64_decode(
             'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABAQMAAAAl21bKAAAAA1BMVEUAAACnej3aAAAAAXRSTlMAQObYZgAAAApJREFUCNdjYAAAAAIAAeIhvDMAAAAASUVORK5CYII=',
-        ));
+        );
+        $filter = fn () => [
+            'response' => ['code' => 200, 'message' => 'OK'],
+            'body' => $pngBytes,
+            'headers' => ['content-type' => 'image/png'],
+        ];
+        add_filter('pre_http_request', $filter);
 
         try {
             $messages = [[
                 'role' => 'user',
                 'content' => [
-                    ['type' => 'image', 'source' => ['type' => 'url', 'url' => 'file://'.$tmp]],
+                    ['type' => 'image', 'source' => ['type' => 'url', 'url' => 'https://example.com/photo.png']],
                 ],
             ]];
 
@@ -209,29 +213,27 @@ class GeminiProviderTest extends TestCase
             $parts = $result[0]['parts'];
             $this->assertSame('image/png', $parts[0]['inlineData']['mimeType']);
         } finally {
-            @unlink($tmp);
+            remove_filter('pre_http_request', $filter);
         }
     }
 
-    public function test_convert_messages_url_image_defaults_mime_when_extension_missing(): void
+    public function test_convert_messages_url_image_detects_jpeg_when_extension_missing(): void
     {
-        // No extension on the path. Regression test for an older bug where
-        // `'image/' . pathinfo(...) ?: 'jpeg'` was parsed as
-        // `'image/' . (pathinfo(...) ?: 'jpeg')` — except `pathinfo()` returns
-        // `''` (empty string, falsy) when there's no extension, so the
-        // fallback worked. The bug version's actual issue is now pinned: an
-        // empty pathinfo must collapse to `jpeg`, not bare `'image/'`.
-        $tmp = tempnam(sys_get_temp_dir(), 'gemini-test-noext-');
-        // 1×1 JPEG body — smallest plausible content.
-        file_put_contents($tmp, base64_decode(
+        $jpgBytes = base64_decode(
             '/9j/4AAQSkZJRgABAQEASABIAAD/2wBDAAYEBQYFBAYGBQYHBwYIChAKCgkJChQODwwQFxQYGBcUFhYaHSUfGhsjHBYWICwgIyYnKSopGR8tMC0oMCUoKSj/wAALCAABAAEBAREA/8QAFQABAQAAAAAAAAAAAAAAAAAAAAv/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/9oACAEBAAA/AKpgD/9k=',
-        ));
+        );
+        $filter = fn () => [
+            'response' => ['code' => 200, 'message' => 'OK'],
+            'body' => $jpgBytes,
+            'headers' => ['content-type' => 'application/octet-stream'],
+        ];
+        add_filter('pre_http_request', $filter);
 
         try {
             $messages = [[
                 'role' => 'user',
                 'content' => [
-                    ['type' => 'image', 'source' => ['type' => 'url', 'url' => 'file://'.$tmp]],
+                    ['type' => 'image', 'source' => ['type' => 'url', 'url' => 'https://example.com/image-no-ext']],
                 ],
             ]];
 
@@ -240,8 +242,46 @@ class GeminiProviderTest extends TestCase
             $parts = $result[0]['parts'];
             $this->assertSame('image/jpeg', $parts[0]['inlineData']['mimeType']);
         } finally {
-            @unlink($tmp);
+            remove_filter('pre_http_request', $filter);
         }
+    }
+
+    public function test_convert_messages_rejects_file_scheme_url_image(): void
+    {
+        $messages = [[
+            'role' => 'user',
+            'content' => [
+                ['type' => 'text', 'text' => 'Describe'],
+                ['type' => 'image', 'source' => ['type' => 'url', 'url' => 'file:///etc/passwd']],
+            ],
+        ]];
+
+        $result = $this->convertMessages->invoke(null, $messages);
+        $this->assertCount(1, $result[0]['parts']);
+        $this->assertSame('Describe', $result[0]['parts'][0]['text']);
+    }
+
+    public function test_convert_messages_tool_result_maps_function_name(): void
+    {
+        $messages = [
+            [
+                'role' => 'assistant',
+                'content' => [
+                    ['type' => 'tool_use', 'id' => 'gemini_123', 'name' => 'gds__content-list', 'input' => ['type' => 'page']],
+                ],
+            ],
+            [
+                'role' => 'user',
+                'content' => [
+                    ['type' => 'tool_result', 'tool_use_id' => 'gemini_123', 'content' => '{"found":true}'],
+                ],
+            ],
+        ];
+
+        $result = $this->convertMessages->invoke(null, $messages);
+
+        $this->assertCount(2, $result);
+        $this->assertSame('gds__content-list', $result[1]['parts'][0]['functionResponse']['name']);
     }
 
     public function test_convert_messages_tool_result(): void
@@ -394,6 +434,8 @@ class GeminiProviderTest extends TestCase
         $fixture = file_get_contents(__DIR__.'/../../fixtures/'.$filename);
         $contentBlocks = [];
         $currentIndex = -1;
+        $lastUsage = null;
+        $usageEmitted = false;
         $callbacks = [];
 
         $onEvent = function (string $type, array $data) use (&$callbacks) {
@@ -415,7 +457,7 @@ class GeminiProviderTest extends TestCase
 
             $this->processChunk->invokeArgs(
                 $this->provider,
-                [$event, &$contentBlocks, &$currentIndex, $onEvent],
+                [$event, &$contentBlocks, &$currentIndex, $onEvent, &$lastUsage, &$usageEmitted],
             );
         }
 

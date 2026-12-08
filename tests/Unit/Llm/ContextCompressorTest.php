@@ -228,4 +228,25 @@ class ContextCompressorTest extends WP_UnitTestCase
         }
         $this->assertTrue($hasImage, 'Recent image should be preserved');
     }
+
+    public function test_summarize_old_messages_lands_on_plain_user_boundary(): void
+    {
+        $method = new \ReflectionMethod(ContextCompressor::class, 'findSafeSummaryCutoff');
+        $method->setAccessible(true);
+
+        $messages = [
+            ['role' => 'user', 'content' => 'Turn 1'],
+            ['role' => 'assistant', 'content' => [['type' => 'tool_use', 'id' => 't1', 'name' => 'gds__list', 'input' => []]]],
+            ['role' => 'user', 'content' => [['type' => 'tool_result', 'tool_use_id' => 't1', 'content' => '{}']]],
+            ['role' => 'assistant', 'content' => [['type' => 'text', 'text' => 'Done 1']]],
+            ['role' => 'user', 'content' => 'Turn 2'],
+            ['role' => 'assistant', 'content' => [['type' => 'tool_use', 'id' => 't2', 'name' => 'gds__list', 'input' => []]]],
+            ['role' => 'user', 'content' => [['type' => 'tool_result', 'tool_use_id' => 't2', 'content' => '{}']]],
+            ['role' => 'assistant', 'content' => [['type' => 'text', 'text' => 'Done 2']]],
+        ];
+
+        // Index 6 is a tool_result user message; cutoff must walk back to index 4 (plain user "Turn 2").
+        $cutoff = $method->invoke(null, $messages, 6);
+        $this->assertSame(4, $cutoff);
+    }
 }

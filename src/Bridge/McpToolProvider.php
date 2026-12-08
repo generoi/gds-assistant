@@ -25,8 +25,14 @@ class McpToolProvider implements ToolProviderInterface
     /** Cache TTL for tools/list results, in seconds. Short — server catalogs can change. */
     private const TOOLS_CACHE_TTL = 300;
 
+    /** Negative cache TTL when a server fails tools/list, preventing 30s stalls per turn. */
+    private const NEGATIVE_CACHE_TTL = 60;
+
     /** @var array<string, array<string, mixed>>|null In-request cache: tool name → tool def (with _server key) */
     private ?array $toolMap = null;
+
+    /** @var array<string, McpClient> Pooled McpClient instances per server within this request. */
+    private array $clients = [];
 
     private ?int $userId = null;
 
@@ -60,17 +66,6 @@ class McpToolProvider implements ToolProviderInterface
 
         $entry = $this->toolMap[$name] ?? null;
         if (! $entry) {
-            // Fallback: underscore-for-hyphen normalization (LLMs sometimes
-            // rewrite tool names). Mirrors AbilitiesToolProvider's logic.
-            foreach ($this->toolMap ?? [] as $key => $candidate) {
-                if (str_replace('-', '_', $key) === $name) {
-                    $entry = $candidate;
-                    $name = $key;
-                    break;
-                }
-            }
-        }
-        if (! $entry) {
             return new \WP_Error('mcp_tool_not_found', "Unknown MCP tool: {$name}");
         }
 
@@ -79,10 +74,19 @@ class McpToolProvider implements ToolProviderInterface
             return new \WP_Error('mcp_server_gone', "MCP server '{$entry['_server']}' is no longer configured");
         }
 
-        $userId = $this->currentUserId();
-        $client = new McpClient($server, ServerRegistry::auth($server, $userId));
+        $client = $this->getClient($server);
 
         return $client->callTool($entry['_remote_name'], $input);
+    }
+
+    private function getClient(McpServerConfig $server): McpClient
+    {
+        if (! isset($this->clients[$server->name])) {
+            $userId = $this->currentUserId();
+            $this->clients[$server->name] = new McpClient($server, ServerRegistry::auth($server, $userId));
+        }
+
+        return $this->clients[$server->name];
     }
 
     public function handles(string $name): bool
@@ -133,13 +137,18 @@ class McpToolProvider implements ToolProviderInterface
         }
         $cached = get_transient($cacheKey);
         if (is_array($cached)) {
+            if (! empty($cached['__error'])) {
+                return [];
+            }
+
             return $cached;
         }
 
-        $client = new McpClient($server, $auth);
-        $tools = $client->listTools();
+        $client = $this->getClient($server);
+        $tools = $client->listTools(8);
         if (is_wp_error($tools)) {
             error_log("[gds-assistant] Failed to list MCP tools for {$server->name}: {$tools->get_error_message()}");
+            set_transient($cacheKey, ['__error' => true], self::NEGATIVE_CACHE_TTL);
 
             return [];
         }
@@ -176,9 +185,19 @@ class McpToolProvider implements ToolProviderInterface
     {
         $desc = (string) ($tool['description'] ?? '');
         $label = $server->displayLabel();
+        $annotations = is_array($tool['annotations'] ?? null) ? $tool['annotations'] : [];
+
+        // Surface MCP tool annotations as ToolRestrictor prefixes so destructive
+        // remote tools require human approval and read-only tools are classified safe.
+        $riskPrefix = '';
+        if (! empty($annotations['destructiveHint'])) {
+            $riskPrefix = '[DESTRUCTIVE] ';
+        } elseif (! empty($annotations['readOnlyHint'])) {
+            $riskPrefix = '[READ-ONLY] ';
+        }
 
         // Prefix with server label so the LLM knows which service a tool belongs to.
-        return "[{$label}] ".$desc;
+        return $riskPrefix."[{$label}] ".$desc;
     }
 
     /**

@@ -45,6 +45,19 @@ class SseStreamReaderTest extends TestCase
         $this->assertSame('', $buffer, 'A complete line should drain the buffer');
     }
 
+    public function test_accepts_data_prefix_without_space(): void
+    {
+        $buffer = '';
+        SseStreamReader::processChunk(
+            "data:{\"type\":\"text\",\"value\":\"compact\"}\n",
+            $buffer,
+            $this->collect(),
+        );
+
+        $this->assertCount(1, $this->events);
+        $this->assertSame(['type' => 'text', 'value' => 'compact'], $this->events[0]);
+    }
+
     public function test_processes_multiple_events_in_one_chunk(): void
     {
         $buffer = '';

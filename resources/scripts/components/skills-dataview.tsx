@@ -3,7 +3,7 @@ import { useEntityRecords } from "@wordpress/core-data";
 import { useState, useCallback, useRef } from "@wordpress/element";
 import { __ } from "@wordpress/i18n";
 import { pencil, trash, plus, download, upload } from "@wordpress/icons";
-import { Button, Modal, SelectControl } from "@wordpress/components";
+import { Button, Modal, Notice, SelectControl } from "@wordpress/components";
 import apiFetch from "@wordpress/api-fetch";
 
 // ── Types ──────────────────────────────────────────────────
@@ -173,7 +173,6 @@ export function SkillsDataView(): JSX.Element {
     order: view.sort?.direction || "asc",
     search: view.search || undefined,
     context: "edit",
-    _embed: true,
     _refresh: refreshKey, // Cache-bust key to force refetch after mutations
   };
 
@@ -229,26 +228,39 @@ export function SkillsDataView(): JSX.Element {
         const text = await file.text();
         const parsed: unknown = JSON.parse(text);
         // Support both single skill and array
-        const skills: ExportedSkill[] = Array.isArray(parsed)
-          ? (parsed as ExportedSkill[])
-          : [parsed as ExportedSkill];
+        const rawEntries: unknown[] = Array.isArray(parsed) ? parsed : [parsed];
 
         let imported = 0;
-        for (const skill of skills) {
-          if (!skill.title || !skill.prompt) {
+        for (const entry of rawEntries) {
+          if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
             continue;
+          }
+          const skill = entry as Partial<ExportedSkill>;
+          if (
+            typeof skill.title !== "string" ||
+            !skill.title.trim() ||
+            typeof skill.prompt !== "string" ||
+            !skill.prompt.trim()
+          ) {
+            continue;
+          }
+
+          const payload: Record<string, unknown> = {
+            title: skill.title,
+            slug: typeof skill.slug === "string" ? skill.slug : "",
+            content: skill.prompt,
+            excerpt:
+              typeof skill.description === "string" ? skill.description : "",
+            status: "publish",
+          };
+          if (typeof skill.model === "string" && skill.model.trim()) {
+            payload.meta = { _assistant_model: skill.model.trim() };
           }
 
           await apiFetch({
             path: "/wp/v2/assistant-skills",
             method: "POST",
-            data: {
-              title: skill.title,
-              slug: skill.slug || "",
-              content: skill.prompt,
-              excerpt: skill.description || "",
-              status: "publish",
-            },
+            data: payload,
           });
           imported++;
         }
@@ -392,6 +404,7 @@ function SkillEditModal({
   const [model, setModel] = useState(skill.model);
   const [schedule, setSchedule] = useState(skill.schedule);
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
 
   const modelOptions: Array<{ label: string; value: string }> = [
     { label: __("Default (user selection)", "gds-assistant"), value: "" },
@@ -423,6 +436,11 @@ function SkillEditModal({
 
   return (
     <Modal title={`Edit: ${skill.title}`} onRequestClose={onClose}>
+      {error && (
+        <Notice status="error" isDismissible={false}>
+          {error}
+        </Notice>
+      )}
       <SelectControl
         label={__("Model", "gds-assistant")}
         value={model}
@@ -457,10 +475,35 @@ function SkillEditModal({
         <Button
           variant="primary"
           isBusy={saving}
+          disabled={saving}
           onClick={async () => {
+            setError(null);
             setSaving(true);
-            await onSave({ id: skill.id, title: skill.title, model, schedule });
-            setSaving(false);
+            try {
+              await onSave({
+                id: skill.id,
+                title: skill.title,
+                model,
+                schedule,
+              });
+            } catch (err) {
+              let message: string = __(
+                "Failed to save skill settings.",
+                "gds-assistant",
+              );
+              if (err instanceof Error && err.message) {
+                message = err.message;
+              } else if (
+                err &&
+                typeof err === "object" &&
+                typeof (err as { message?: unknown }).message === "string"
+              ) {
+                message = (err as { message: string }).message;
+              }
+              setError(message);
+            } finally {
+              setSaving(false);
+            }
           }}
         >
           {__("Save", "gds-assistant")}
