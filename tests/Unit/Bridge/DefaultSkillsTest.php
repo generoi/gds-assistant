@@ -36,7 +36,6 @@ class DefaultSkillsTest extends TestCase
     private function collapse(string $slug): ?\WP_Post
     {
         $method = new \ReflectionMethod(DefaultSkills::class, 'collapseDuplicates');
-        $method->setAccessible(true);
 
         return $method->invoke(null, $slug);
     }

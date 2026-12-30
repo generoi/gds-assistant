@@ -23,13 +23,9 @@ class GeminiProviderTest extends TestCase
         parent::setUp();
         $this->provider = new GeminiProvider('test-key', 'gemini-2.5-flash');
         $this->processChunk = new ReflectionMethod(GeminiProvider::class, 'processChunk');
-        $this->processChunk->setAccessible(true);
         $this->convertMessages = new ReflectionMethod(GeminiProvider::class, 'convertMessages');
-        $this->convertMessages->setAccessible(true);
         $this->convertTools = new ReflectionMethod(GeminiProvider::class, 'convertTools');
-        $this->convertTools->setAccessible(true);
         $this->sanitizeSchema = new ReflectionMethod(GeminiProvider::class, 'sanitizeSchema');
-        $this->sanitizeSchema->setAccessible(true);
     }
 
     public function test_name(): void

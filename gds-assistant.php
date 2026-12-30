@@ -6,7 +6,7 @@ Plugin URI:   https://genero.fi
 Description:  AI-powered admin assistant with WordPress tool access
 Version:      0.1.0
 Requires at least: 6.5
-Tested up to: 7.0
+Tested up to: 7.2
 Requires PHP: 8.0
 Author:       Genero
 Author URI:   https://genero.fi/

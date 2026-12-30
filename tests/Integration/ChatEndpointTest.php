@@ -7,6 +7,7 @@ use GeneroWP\Assistant\Api\RateLimiter;
 use GeneroWP\Assistant\Storage\ConversationStore;
 use GeneroWP\Assistant\Tests\TestCase;
 use WP_REST_Request;
+use WP_REST_Response;
 
 class ChatEndpointTest extends TestCase
 {
@@ -56,6 +57,8 @@ class ChatEndpointTest extends TestCase
 
         // Allow subscribers via filter
         add_filter('gds-assistant/capability', fn () => 'read');
+        // Only the permission check: with an API key the endpoint would stream a real answer and exit.
+        add_filter('rest_dispatch_request', fn () => new WP_REST_Response(null, 204));
 
         $request = new WP_REST_Request('POST', '/gds-assistant/v1/chat');
         $request->set_body_params([
@@ -63,11 +66,7 @@ class ChatEndpointTest extends TestCase
         ]);
         $response = rest_do_request($request);
 
-        // Should pass permission check (may fail for other reasons like no provider)
-        $this->assertNotEquals(401, $response->get_status());
-        $this->assertNotEquals(403, $response->get_status());
-
-        remove_all_filters('gds-assistant/capability');
+        $this->assertSame(204, $response->get_status());
     }
 
     public function test_requires_messages_param(): void
@@ -127,7 +126,6 @@ class ChatEndpointTest extends TestCase
     private function mergeRoles(array $messages): array
     {
         $m = new \ReflectionMethod(ChatEndpoint::class, 'mergeConsecutiveRoles');
-        $m->setAccessible(true);
 
         return $m->invoke(null, $messages);
     }

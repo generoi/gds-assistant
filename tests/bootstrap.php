@@ -1,6 +1,8 @@
 <?php
 
-require_once dirname(__DIR__).'/vendor/autoload.php';
+if (file_exists($autoload = dirname(__DIR__).'/vendor/autoload.php')) {
+    require_once $autoload;
+}
 
 // Polyfill Acorn's env() for test environments where Laravel isn't loaded
 if (! function_exists('env')) {

@@ -142,7 +142,7 @@ class ConversationEndpointTest extends TestCase
 
         // Verify it's archived
         $conv = $this->store->get($uuid);
-        $this->assertEquals(1, $conv['archived']);
+        $this->assertTrue($conv->archived);
     }
 
     public function test_update_returns_403_for_other_user(): void
@@ -177,7 +177,7 @@ class ConversationEndpointTest extends TestCase
         // Conversation still exists but is archived
         $conv = $this->store->get($uuid);
         $this->assertNotNull($conv);
-        $this->assertEquals(1, $conv['archived']);
+        $this->assertTrue($conv->archived);
     }
 
     public function test_delete_returns_403_for_other_user(): void
@@ -196,6 +196,6 @@ class ConversationEndpointTest extends TestCase
 
         // Conversation should NOT be archived
         $conv = $this->store->get($uuid);
-        $this->assertEquals(0, $conv['archived']);
+        $this->assertFalse($conv->archived);
     }
 }

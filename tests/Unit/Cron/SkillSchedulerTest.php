@@ -11,6 +11,8 @@ class SkillSchedulerTest extends TestCase
     protected function setUp(): void
     {
         parent::setUp();
+        // Only an administrator's schedule is kept.
+        wp_set_current_user($this->createAdminUser());
         // Register the assistant_skill post type if not already registered
         if (! post_type_exists('assistant_skill')) {
             register_post_type('assistant_skill', [
@@ -112,7 +114,6 @@ class SkillSchedulerTest extends TestCase
     public function test_pending_approval_tools_detects_unexecuted_gated_actions(): void
     {
         $method = new ReflectionMethod(SkillScheduler::class, 'pendingApprovalTools');
-        $method->setAccessible(true);
 
         $messages = [
             ['role' => 'user', 'content' => 'do the thing'],
@@ -134,7 +135,6 @@ class SkillSchedulerTest extends TestCase
     public function test_pending_approval_tools_empty_when_all_executed(): void
     {
         $method = new ReflectionMethod(SkillScheduler::class, 'pendingApprovalTools');
-        $method->setAccessible(true);
 
         $messages = [
             ['role' => 'user', 'content' => [

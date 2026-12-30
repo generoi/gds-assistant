@@ -24,7 +24,6 @@ class EditorRoundTripTest extends TestCase
     private function splice(array $messages, array $results, callable $onEvent): array
     {
         $m = new \ReflectionMethod(ChatEndpoint::class, 'handleClientToolResults');
-        $m->setAccessible(true);
 
         return $m->invoke(new ChatEndpoint(Plugin::getInstance()), $messages, $results, $onEvent, 'conv-1', get_current_user_id());
     }
@@ -32,7 +31,6 @@ class EditorRoundTripTest extends TestCase
     private function editorPrompt(array $ctx): string
     {
         $m = new \ReflectionMethod(ChatEndpoint::class, 'editorContextPrompt');
-        $m->setAccessible(true);
 
         return $m->invoke(new ChatEndpoint(Plugin::getInstance()), $ctx);
     }

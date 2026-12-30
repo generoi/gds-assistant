@@ -23,13 +23,9 @@ class OpenAiProviderTest extends TestCase
         parent::setUp();
         $this->provider = new OpenAiCompatibleProvider('test-key', 'gpt-4o');
         $this->processChunk = new ReflectionMethod(OpenAiCompatibleProvider::class, 'processChunk');
-        $this->processChunk->setAccessible(true);
         $this->convertTools = new ReflectionMethod(OpenAiCompatibleProvider::class, 'convertTools');
-        $this->convertTools->setAccessible(true);
         $this->sanitizeSchema = new ReflectionMethod(OpenAiCompatibleProvider::class, 'sanitizeSchema');
-        $this->sanitizeSchema->setAccessible(true);
         $this->convertMessage = new ReflectionMethod(OpenAiCompatibleProvider::class, 'convertMessage');
-        $this->convertMessage->setAccessible(true);
     }
 
     public function test_name(): void
@@ -213,7 +209,6 @@ class OpenAiProviderTest extends TestCase
     public function test_convert_message_to_list_emits_all_parallel_tool_results(): void
     {
         $method = new ReflectionMethod(OpenAiCompatibleProvider::class, 'convertMessageToList');
-        $method->setAccessible(true);
 
         $msg = [
             'role' => 'user',
