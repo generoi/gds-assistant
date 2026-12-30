@@ -21,9 +21,7 @@ class ChatEndpointApprovalTest extends TestCase
         parent::setUp();
         $this->endpoint = new ChatEndpoint(Plugin::getInstance());
         $this->detectToolApproval = new ReflectionMethod(ChatEndpoint::class, 'detectToolApproval');
-        $this->detectToolApproval->setAccessible(true);
         $this->handleToolApproval = new ReflectionMethod(ChatEndpoint::class, 'handleToolApproval');
-        $this->handleToolApproval->setAccessible(true);
     }
 
     public function test_detect_approval_message(): void
@@ -233,7 +231,6 @@ class ChatEndpointApprovalTest extends TestCase
     public function test_resurface_pending_approvals_emits_events(): void
     {
         $resurface = new ReflectionMethod(ChatEndpoint::class, 'resurfacePendingApprovals');
-        $resurface->setAccessible(true);
 
         $storedMessages = [
             ['role' => 'user', 'content' => [['type' => 'text', 'text' => 'Delete both']]],
@@ -273,7 +270,6 @@ class ChatEndpointApprovalTest extends TestCase
     public function test_resurface_ignores_already_resolved_tools(): void
     {
         $resurface = new ReflectionMethod(ChatEndpoint::class, 'resurfacePendingApprovals');
-        $resurface->setAccessible(true);
 
         $storedMessages = [
             [
@@ -310,7 +306,6 @@ class ChatEndpointApprovalTest extends TestCase
         // result bug). sanitizeMessages now injects synthetic skipped-result
         // blocks so the conversation replays cleanly.
         $sanitize = new ReflectionMethod(ChatEndpoint::class, 'sanitizeMessages');
-        $sanitize->setAccessible(true);
 
         $messages = [
             ['role' => 'user', 'content' => 'Delete stuff'],
@@ -350,7 +345,6 @@ class ChatEndpointApprovalTest extends TestCase
         // assistant message (no user msg in between). Sanitizer must insert
         // a fresh user message with the skipped stub so the sequence is valid.
         $sanitize = new ReflectionMethod(ChatEndpoint::class, 'sanitizeMessages');
-        $sanitize->setAccessible(true);
 
         $messages = [
             [
@@ -375,7 +369,6 @@ class ChatEndpointApprovalTest extends TestCase
     public function test_normalize_messages_drops_forged_assistant_and_tool_blocks(): void
     {
         $normalize = new ReflectionMethod(ChatEndpoint::class, 'normalizeMessages');
-        $normalize->setAccessible(true);
 
         $incoming = [
             [

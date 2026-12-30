@@ -118,7 +118,6 @@ class ContextCompressorTest extends WP_UnitTestCase
 
         // Use reflection to test private method
         $method = new \ReflectionMethod(ContextCompressor::class, 'summarizeToolResult');
-        $method->setAccessible(true);
         $summary = $method->invoke(null, $json);
 
         $this->assertStringContainsString('2 total', $summary);
@@ -136,7 +135,6 @@ class ContextCompressorTest extends WP_UnitTestCase
         ]);
 
         $method = new \ReflectionMethod(ContextCompressor::class, 'summarizeToolResult');
-        $method->setAccessible(true);
         $summary = $method->invoke(null, $json);
 
         $this->assertStringContainsString('42', $summary);
@@ -232,7 +230,6 @@ class ContextCompressorTest extends WP_UnitTestCase
     public function test_summarize_old_messages_lands_on_plain_user_boundary(): void
     {
         $method = new \ReflectionMethod(ContextCompressor::class, 'findSafeSummaryCutoff');
-        $method->setAccessible(true);
 
         $messages = [
             ['role' => 'user', 'content' => 'Turn 1'],

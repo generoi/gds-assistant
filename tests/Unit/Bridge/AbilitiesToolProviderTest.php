@@ -109,6 +109,10 @@ class AbilitiesToolProviderTest extends TestCase
             $this->markTestSkipped('WP Abilities API not available.');
         }
 
+        // Only this test's: the theme's abilities would register a second time.
+        remove_all_actions('wp_abilities_api_categories_init');
+        remove_all_actions('wp_abilities_api_init');
+
         add_action('wp_abilities_api_categories_init', function (): void {
             wp_register_ability_category('gds-assistant-test', [
                 'label' => 'GDS Assistant Test',

@@ -285,7 +285,6 @@ class SettingsPage
 
         $reflect = new \ReflectionClass(ProviderRegistry::class);
         $prop = $reflect->getProperty('providers');
-        $prop->setAccessible(true);
 
         return $prop->getValue();
     }

@@ -15,7 +15,6 @@ class OAuthAuthTest extends TestCase
     public function test_pkce_challenge_matches_rfc7636_appendix_b(): void
     {
         $method = new ReflectionMethod(OAuthAuth::class, 'pkceChallenge');
-        $method->setAccessible(true);
 
         $verifier = 'dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk';
         $expectedChallenge = 'E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM';
@@ -26,7 +25,6 @@ class OAuthAuthTest extends TestCase
     public function test_random_url_safe_uses_unreserved_characters(): void
     {
         $method = new ReflectionMethod(OAuthAuth::class, 'randomUrlSafe');
-        $method->setAccessible(true);
 
         $out = $method->invoke(null, 32);
         // base64url alphabet + no padding.
@@ -37,7 +35,6 @@ class OAuthAuthTest extends TestCase
     public function test_random_url_safe_produces_distinct_values(): void
     {
         $method = new ReflectionMethod(OAuthAuth::class, 'randomUrlSafe');
-        $method->setAccessible(true);
 
         $a = $method->invoke(null, 32);
         $b = $method->invoke(null, 32);

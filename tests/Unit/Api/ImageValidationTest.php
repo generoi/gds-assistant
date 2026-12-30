@@ -18,7 +18,6 @@ class ImageValidationTest extends TestCase
         parent::setUp();
         $this->endpoint = new ChatEndpoint(Plugin::getInstance());
         $this->normalizeMessages = new ReflectionMethod(ChatEndpoint::class, 'normalizeMessages');
-        $this->normalizeMessages->setAccessible(true);
     }
 
     public function test_valid_image_passes(): void

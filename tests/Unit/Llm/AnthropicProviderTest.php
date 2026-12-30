@@ -19,12 +19,10 @@ class AnthropicProviderTest extends TestCase
         parent::setUp();
         $this->provider = new AnthropicProvider('test-key', 'claude-sonnet-4-6');
         $this->processEvent = new ReflectionMethod(AnthropicProvider::class, 'processEvent');
-        $this->processEvent->setAccessible(true);
         $this->cacheControlLastMessage = new ReflectionMethod(
             AnthropicProvider::class,
             'cacheControlLastMessage',
         );
-        $this->cacheControlLastMessage->setAccessible(true);
     }
 
     public function test_name(): void

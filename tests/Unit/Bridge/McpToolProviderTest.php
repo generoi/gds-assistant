@@ -106,7 +106,6 @@ class McpToolProviderTest extends TestCase
     public function test_decorate_description_maps_annotations(): void
     {
         $method = new \ReflectionMethod(McpToolProvider::class, 'decorateDescription');
-        $method->setAccessible(true);
 
         $server = new McpServerConfig('asana', 'https://mcp.asana.com/mcp', label: 'Asana');
 
